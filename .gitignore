@@ -1,0 +1,12 @@
+build/
+models/
+llama.cpp/
+data/
+.cache/
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+*.npy
+*.gguf
+*.user
