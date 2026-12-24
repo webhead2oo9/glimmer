@@ -37,10 +37,10 @@ void sample_next(const float* logits, int n, const SampleParams* params, const i
 void sample_rows(const float* logits, int n, int rows, const SampleParams* params, const int32_t* pos,
                  const int32_t* seq, int32_t* ids, void* scratch, cudaStream_t stream);
 
-// Batched DFlash-2 speculative verification over `rows` (= n_draft + 1) target logit rows [rows, n].
+// Batched DFlash-2 speculative verification over `rows` (= n_draft + 1) target logit rows [rows, n] (modified in-place when penalties apply).
 // Greedy mode checks argmax(logits[r]) == draft_ids[r + 1]; stochastic mode performs exact rejection sampling
 // against (q_ids, q_probs) with full penalty + top_k/top_p/min_p + temperature filtering.
-void sample_verify_dflash(const float* logits, int n, int rows, const SampleParams* params, bool greedy,
+void sample_verify_dflash(float* logits, int n, int rows, const SampleParams* params, bool greedy,
                           const int32_t* pos, const int32_t* seq, const int32_t* draft_ids, const int32_t* q_ids,
                           const float* q_probs, int q_k, int32_t* out_ids, uint8_t* accepted, void* scratch,
                           cudaStream_t stream);

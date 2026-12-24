@@ -28,6 +28,42 @@ constexpr size_t smem_bytes(int NT) {
     return static_cast<size_t>(8 * NT) * kSlabStride + static_cast<size_t>(8 * NT) * (kSlab / 32) * sizeof(float2);
 }
 
+// 2-stage cp.async shared-memory ring size for Q4_K MMQ (stages ActQ8 + MAT * 16 * WARPS Q4_K superblocks).
+constexpr size_t stage_bytes_q4k(int NT, int WARPS, int MAT = 1) {
+    return smem_bytes(NT) + static_cast<size_t>(MAT) * static_cast<size_t>(16 * WARPS) * (128 + 16);
+}
+
+constexpr size_t smem_bytes_q4k_2stage(int NT, int WARPS, int MAT = 1) {
+    return 2 * stage_bytes_q4k(NT, WARPS, MAT);
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src, bool valid) {
+    if (valid) {
+        const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(gmem_src));
+    } else {
+        *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0, 0, 0, 0);
+    }
+}
+
+__device__ __forceinline__ void cp_async8_ca(void* smem_dst, const void* gmem_src, bool valid) {
+    if (valid) {
+        const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" : : "r"(smem_addr), "l"(gmem_src));
+    } else {
+        *reinterpret_cast<float2*>(smem_dst) = make_float2(0.0f, 0.0f);
+    }
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
 // c += a . b over 32 k (A 16 x 32 row-major: a0, a2 row g; a1, a3 row g + 8; B 32 x 8: b0, b1 token g)
 __device__ __forceinline__ void mma_k32(int (&c)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
@@ -319,14 +355,14 @@ __device__ __forceinline__ void tile_range(const uint8_t* const (&rows)[MAT][2],
     }
     const Slab x{sq, sds};
     for (int sb = sb0; sb < sb1; ++sb) {
+        stage(sb, sq, sds);
+        if constexpr (SINGLE_WARP) __syncwarp();
+        else __syncthreads();
         WFrag<TYPE> w[MAT];
 #pragma unroll
         for (int m = 0; m < MAT; ++m) {
             w[m].load(rows[m][0], rows[m][1], drows[m][0], drows[m][1], sb, n_sb, t);
         }
-        stage(sb, sq, sds);
-        if constexpr (SINGLE_WARP) __syncwarp();
-        else __syncthreads();
 #pragma unroll
         for (int m = 0; m < MAT; ++m) w[m].template mma<NT>(x, n_active, g, t, acc[m]);
         if constexpr (SINGLE_WARP) __syncwarp();
@@ -340,6 +376,355 @@ __device__ __forceinline__ void tile(const uint8_t* const (&rows)[MAT][2], const
                                      float (&acc)[MAT][NT][4]) {
     const int n_sb = K / kSlab;
     tile_range<TYPE, MAT, NT, SINGLE_WARP>(rows, drows, n_sb, 0, n_sb, n_active, smem, stage, acc);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2-Stage cp.async Weight + Activation Ring with Superblock Integer Scale Accumulation for Q4_K
+//
+// Stages ActQ8 (xq via 16B cp.async.cg, xds via 8B cp.async.ca) AND Q4_K weights (qs via 128B coalesced
+// 8-thread cp.async.cg with 0-conflict XOR swizzle `c16 ^ ((lr & 3) << 1)`, hdr via 16B cp.async.cg)
+// directly from L2/HBM into a 2-stage shared-memory ring with zero staging registers and 1 barrier/slab.
+
+template <int NT, int WARPS>
+__device__ __forceinline__ void stage_act_q8_async(int t0, int nt, const int8_t* __restrict__ xq,
+                                                   const float2* __restrict__ xds, int K, int sb, int8_t* sq,
+                                                   float2* sds) {
+    constexpr int kThreads = 32 * WARPS;
+    constexpr int kQTotal  = 8 * NT * 16;
+    constexpr int kDsTotal = 8 * NT * 8;
+#pragma unroll
+    for (int base = 0; base < kQTotal; base += kThreads) {
+        const int i = base + static_cast<int>(threadIdx.x);
+        if (kQTotal % kThreads == 0 || i < kQTotal) {
+            const int     j   = i >> 4;
+            const int     c16 = i & 15;
+            const bool    ok  = (j < nt);
+            const int8_t* src = ok ? (xq + static_cast<size_t>(t0 + j) * K + sb * kSlab + c16 * 16) : xq;
+            cp_async16_cg(sq + j * kSlabStride + c16 * 16, src, ok);
+        }
+    }
+#pragma unroll
+    for (int base = 0; base < kDsTotal; base += kThreads) {
+        const int i = base + static_cast<int>(threadIdx.x);
+        if (kDsTotal % kThreads == 0 || i < kDsTotal) {
+            const int     j   = i >> 3;
+            const int     b   = i & 7;
+            const bool    ok  = (j < nt);
+            const float2* src = ok ? (xds + static_cast<size_t>(t0 + j) * (K / 32) + sb * 8 + b) : xds;
+            cp_async8_ca(sds + b * 8 * NT + j, src, ok);
+        }
+    }
+}
+
+template <int WARPS>
+__device__ __forceinline__ void stage_w_q4k_async(uint8_t* sm_qs, uint4* sm_hdr, const uint8_t* __restrict__ W,
+                                                  const uint16_t* __restrict__ Wd, uint64_t row_bytes,
+                                                  uint64_t d_stride, int64_t rbase, int64_t rows, int sb) {
+    constexpr int kThreads = 32 * WARPS;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int      idx     = u * kThreads + static_cast<int>(threadIdx.x);
+        const int      lr      = idx >> 3;
+        const int      c16     = idx & 7;
+        const int      swz_c16 = c16 ^ ((lr & 3) << 1);
+        const int64_t  r       = rbase + lr;
+        const bool     ok      = (r < rows);
+        const uint8_t* src =
+            ok ? (W + static_cast<uint64_t>(r) * row_bytes + static_cast<size_t>(sb) * 128 + c16 * 16) : W;
+        cp_async16_cg(sm_qs + lr * 128 + swz_c16 * 16, src, ok);
+    }
+    if (static_cast<int>(threadIdx.x) < 16 * WARPS) {
+        const int      lr  = static_cast<int>(threadIdx.x);
+        const int64_t  r   = rbase + lr;
+        const bool     ok  = (r < rows);
+        const uint8_t* src = ok ? (reinterpret_cast<const uint8_t*>(Wd + static_cast<uint64_t>(r) * d_stride) +
+                                   static_cast<size_t>(sb) * 16)
+                                : reinterpret_cast<const uint8_t*>(Wd);
+        cp_async16_cg(&sm_hdr[lr], src, ok);
+    }
+}
+
+__device__ __forceinline__ void unpack_q4k_sc_mn_pair(const uint4& h, int j, uint32_t& sc2, uint32_t& mn2) {
+    if (j < 2) {
+        sc2 = (h.y >> (16 * j)) & 0x3F3Fu;
+        mn2 = (h.z >> (16 * j)) & 0x3F3Fu;
+    } else {
+        const int sh = 16 * (j - 2);
+        sc2          = ((h.w >> sh) & 0x0F0Fu) | (((h.y >> sh) & 0xC0C0u) >> 2);
+        mn2          = ((h.w >> (sh + 4)) & 0x0F0Fu) | (((h.z >> sh) & 0xC0C0u) >> 2);
+    }
+}
+
+template <int NT, int WARPS>
+__device__ __forceinline__ void mma_q4k_stage(const int8_t* sq, const float2* sds, const uint8_t* sm_qs,
+                                              const uint4* sm_hdr, int n_active, int warp, int g, int t,
+                                              float (&acc)[NT][4]) {
+    const Slab  x{sq, sds};
+    const int   lr0    = warp * 16 + g;
+    const int   lr1    = lr0 + 8;
+    const uint4 hdr0   = sm_hdr[lr0];
+    const uint4 hdr1   = sm_hdr[lr1];
+    const float d0     = half_bits_to_f32(static_cast<uint16_t>(hdr0.x));
+    const float ndmin0 = -half_bits_to_f32(static_cast<uint16_t>(hdr0.x >> 16));
+    const float d1     = half_bits_to_f32(static_cast<uint16_t>(hdr1.x));
+    const float ndmin1 = -half_bits_to_f32(static_cast<uint16_t>(hdr1.x >> 16));
+
+    float sd[NT][4] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q_off = ((2 * j + (t >> 1)) ^ ((g & 3) << 1)) * 16 + (t & 1) * 8;
+        const int2 q0   = *reinterpret_cast<const int2*>(sm_qs + lr0 * 128 + q_off);
+        const int2 q1   = *reinterpret_cast<const int2*>(sm_qs + lr1 * 128 + q_off);
+
+        uint32_t sc2_0, mn2_0, sc2_1, mn2_1;
+        unpack_q4k_sc_mn_pair(hdr0, j, sc2_0, mn2_0);
+        unpack_q4k_sc_mn_pair(hdr1, j, sc2_1, mn2_1);
+
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+            const int s   = 2 * j + hi;
+            const int sh4 = hi * 4;
+            const int a00 = static_cast<int>((static_cast<uint32_t>(q0.x) >> sh4) & 0x0F0F0F0Fu);
+            const int a01 = static_cast<int>((static_cast<uint32_t>(q0.y) >> sh4) & 0x0F0F0F0Fu);
+            const int a10 = static_cast<int>((static_cast<uint32_t>(q1.x) >> sh4) & 0x0F0F0F0Fu);
+            const int a11 = static_cast<int>((static_cast<uint32_t>(q1.y) >> sh4) & 0x0F0F0F0Fu);
+
+            const int   sh8 = hi * 8;
+            const int   sc0 = static_cast<int>((sc2_0 >> sh8) & 0xFFu);
+            const int   sc1 = static_cast<int>((sc2_1 >> sh8) & 0xFFu);
+            const float mn0 = ndmin0 * static_cast<float>((mn2_0 >> sh8) & 0xFFu);
+            const float mn1 = ndmin1 * static_cast<float>((mn2_1 >> sh8) & 0xFFu);
+
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                if (n < n_active) {
+                    const int2 b = *reinterpret_cast<const int2*>(x.q + (8 * n + g) * kSlabStride + 32 * s + 8 * t);
+                    int        c[4] = {0, 0, 0, 0};
+                    mma_k32(c, a00, a10, a01, a11, b.x, b.y);
+                    const float4 xx = x.template ds2<NT>(s, 8 * n + 2 * t);
+                    sd[n][0]        = fmaf(static_cast<float>(sc0 * c[0]), xx.x, sd[n][0]);
+                    sd[n][1]        = fmaf(static_cast<float>(sc0 * c[1]), xx.z, sd[n][1]);
+                    sd[n][2]        = fmaf(static_cast<float>(sc1 * c[2]), xx.x, sd[n][2]);
+                    sd[n][3]        = fmaf(static_cast<float>(sc1 * c[3]), xx.z, sd[n][3]);
+                    acc[n][0]       = fmaf(mn0, xx.y, acc[n][0]);
+                    acc[n][1]       = fmaf(mn0, xx.w, acc[n][1]);
+                    acc[n][2]       = fmaf(mn1, xx.y, acc[n][2]);
+                    acc[n][3]       = fmaf(mn1, xx.w, acc[n][3]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        acc[n][0] = fmaf(d0, sd[n][0], acc[n][0]);
+        acc[n][1] = fmaf(d0, sd[n][1], acc[n][1]);
+        acc[n][2] = fmaf(d1, sd[n][2], acc[n][2]);
+        acc[n][3] = fmaf(d1, sd[n][3], acc[n][3]);
+    }
+}
+
+template <int NT, int WARPS>
+__device__ __forceinline__ void tile_range_q4k_async(const uint8_t* __restrict__ W, const uint16_t* __restrict__ Wd,
+                                                     uint64_t row_bytes, uint64_t d_stride, int64_t rbase, int64_t rows,
+                                                     int K, const int8_t* __restrict__ xq,
+                                                     const float2* __restrict__ xds, int t0, int nt, int sb0, int sb1,
+                                                     uint8_t* smem, float (&acc)[NT][4]) {
+    constexpr size_t kActQOff    = 0;
+    constexpr size_t kActDsOff   = static_cast<size_t>(8 * NT) * kSlabStride;
+    constexpr size_t kWQsOff     = smem_bytes(NT);
+    constexpr size_t kWHdrOff    = kWQsOff + static_cast<size_t>(16 * WARPS) * 128;
+    constexpr size_t kStageBytes = stage_bytes_q4k(NT, WARPS, 1);
+
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
+    }
+    if (sb0 >= sb1) return;
+
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int g        = lane >> 2;
+    const int t        = lane & 3;
+    const int n_active = (nt + 7) >> 3;
+
+    auto issue_stage = [&](uint8_t* base, int sb) {
+        stage_act_q8_async<NT, WARPS>(t0, nt, xq, xds, K, sb, reinterpret_cast<int8_t*>(base + kActQOff),
+                                      reinterpret_cast<float2*>(base + kActDsOff));
+        stage_w_q4k_async<WARPS>(base + kWQsOff, reinterpret_cast<uint4*>(base + kWHdrOff), W, Wd, row_bytes, d_stride,
+                                 rbase, rows, sb);
+        cp_async_commit();
+    };
+
+    issue_stage(smem, sb0);
+
+    for (int sb = sb0; sb < sb1; ++sb) {
+        const bool     odd        = ((sb - sb0) & 1) != 0;
+        uint8_t* const stage_cur  = smem + (odd ? kStageBytes : 0);
+        uint8_t* const stage_next = smem + (odd ? 0 : kStageBytes);
+
+        cp_async_wait<0>();
+        if constexpr (WARPS == 1) __syncwarp();
+        else __syncthreads();
+
+        if (sb + 1 < sb1) {
+            issue_stage(stage_next, sb + 1);
+        }
+
+        mma_q4k_stage<NT, WARPS>(reinterpret_cast<const int8_t*>(stage_cur + kActQOff),
+                                 reinterpret_cast<const float2*>(stage_cur + kActDsOff), stage_cur + kWQsOff,
+                                 reinterpret_cast<const uint4*>(stage_cur + kWHdrOff), n_active, warp, g, t, acc);
+    }
+}
+
+// Split-Warp 2-Matrix (SwiGLU Gate | Up) 2-stage cp.async ring:
+// 4 warps (128 threads) own 32 output rows: warps 0..1 compute Wg[0..31], warps 2..3 compute Wu[0..31] IN PARALLEL
+// sharing one ActQ8 buffer! Cuts per-thread registers in half (REG ~84 vs 164) and doubles SM occupancy to 12 warps/SM!
+constexpr size_t stage_bytes_q4k_split2(int NT, int HALF_WARPS) {
+    return smem_bytes(NT) + 2 * static_cast<size_t>(16 * HALF_WARPS) * (128 + 16);
+}
+
+constexpr size_t smem_bytes_q4k_split2_2stage(int NT, int HALF_WARPS) {
+    return 2 * stage_bytes_q4k_split2(NT, HALF_WARPS);
+}
+
+template <int NT, int HALF_WARPS>
+__device__ __forceinline__ void tile_range_q4k_split2_async(
+    const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t rb_g, uint64_t ds_g,
+    const uint8_t* __restrict__ Wu, const uint16_t* __restrict__ Wud, uint64_t rb_u, uint64_t ds_u, int64_t rbase,
+    int64_t rows, int K, const int8_t* __restrict__ xq, const float2* __restrict__ xds, int t0, int nt, int sb0,
+    int sb1, uint8_t* smem, float (&acc)[NT][4]) {
+    constexpr int    kTotalWarps = 2 * HALF_WARPS;
+    constexpr int    kHalfRows   = 16 * HALF_WARPS;
+    constexpr int    kThreads    = 32 * kTotalWarps;
+    constexpr size_t kActQOff    = 0;
+    constexpr size_t kActDsOff   = static_cast<size_t>(8 * NT) * kSlabStride;
+    constexpr size_t kWgQsOff    = smem_bytes(NT);
+    constexpr size_t kWuQsOff    = kWgQsOff + static_cast<size_t>(kHalfRows) * 128;
+    constexpr size_t kWgHdrOff   = kWuQsOff + static_cast<size_t>(kHalfRows) * 128;
+    constexpr size_t kWuHdrOff   = kWgHdrOff + static_cast<size_t>(kHalfRows) * 16;
+    constexpr size_t kStageBytes = stage_bytes_q4k_split2(NT, HALF_WARPS);
+
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
+    }
+    if (sb0 >= sb1) return;
+
+    const int  warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int  lane     = static_cast<int>(threadIdx.x) & 31;
+    const int  g        = lane >> 2;
+    const int  t        = lane & 3;
+    const bool is_up    = (warp >= HALF_WARPS);
+    const int  sub_warp = is_up ? (warp - HALF_WARPS) : warp;
+    const int  n_active = (nt + 7) >> 3;
+
+    auto issue_stage = [&](uint8_t* base, int sb) {
+        stage_act_q8_async<NT, kTotalWarps>(t0, nt, xq, xds, K, sb, reinterpret_cast<int8_t*>(base + kActQOff),
+                                            reinterpret_cast<float2*>(base + kActDsOff));
+        // Cooperatively load kHalfRows of Wg (first half of idx) and kHalfRows of Wu (second half of idx): 4 loads/thread!
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int      idx     = u * kThreads + static_cast<int>(threadIdx.x);
+            const int      tot_lr  = idx >> 3; // 0 .. 2*kHalfRows - 1
+            const int      c16     = idx & 7;
+            const bool     up_mat  = (tot_lr >= kHalfRows);
+            const int      lr      = up_mat ? (tot_lr - kHalfRows) : tot_lr;
+            const int      swz_c16 = c16 ^ ((lr & 3) << 1);
+            const int64_t  r       = rbase + lr;
+            const bool     ok      = (r < rows);
+            const uint8_t* W       = up_mat ? Wu : Wg;
+            const uint64_t rb      = up_mat ? rb_u : rb_g;
+            uint8_t*       dst_qs  = base + (up_mat ? kWuQsOff : kWgQsOff);
+            const uint8_t* src =
+                ok ? (W + static_cast<uint64_t>(r) * rb + static_cast<size_t>(sb) * 128 + c16 * 16) : W;
+            cp_async16_cg(dst_qs + lr * 128 + swz_c16 * 16, src, ok);
+        }
+        if (static_cast<int>(threadIdx.x) < 2 * kHalfRows) {
+            const int       tot_lr = static_cast<int>(threadIdx.x);
+            const bool      up_mat = (tot_lr >= kHalfRows);
+            const int       lr     = up_mat ? (tot_lr - kHalfRows) : tot_lr;
+            const int64_t   r      = rbase + lr;
+            const bool      ok     = (r < rows);
+            const uint16_t* Wd     = up_mat ? Wud : Wgd;
+            const uint64_t  ds     = up_mat ? ds_u : ds_g;
+            uint4*          dst_h  = reinterpret_cast<uint4*>(base + (up_mat ? kWuHdrOff : kWgHdrOff));
+            const uint8_t*  src    = ok ? (reinterpret_cast<const uint8_t*>(Wd + static_cast<uint64_t>(r) * ds) +
+                                       static_cast<size_t>(sb) * 16)
+                                        : reinterpret_cast<const uint8_t*>(Wd);
+            cp_async16_cg(&dst_h[lr], src, ok);
+        }
+        cp_async_commit();
+    };
+
+    issue_stage(smem, sb0);
+
+    for (int sb = sb0; sb < sb1; ++sb) {
+        const bool     odd        = ((sb - sb0) & 1) != 0;
+        uint8_t* const stage_cur  = smem + (odd ? kStageBytes : 0);
+        uint8_t* const stage_next = smem + (odd ? 0 : kStageBytes);
+
+        cp_async_wait<0>();
+        __syncthreads();
+
+        if (sb + 1 < sb1) {
+            issue_stage(stage_next, sb + 1);
+        }
+
+        const auto*    sq     = reinterpret_cast<const int8_t*>(stage_cur + kActQOff);
+        const auto*    sds    = reinterpret_cast<const float2*>(stage_cur + kActDsOff);
+        const uint8_t* my_qs  = stage_cur + (is_up ? kWuQsOff : kWgQsOff);
+        const auto*    my_hdr = reinterpret_cast<const uint4*>(stage_cur + (is_up ? kWuHdrOff : kWgHdrOff));
+        mma_q4k_stage<NT, HALF_WARPS>(sq, sds, my_qs, my_hdr, n_active, sub_warp, g, t, acc);
+    }
+}
+
+// High-T (T >= 64, NT = 8, WARPS = 8) 2-stage cp.async ActQ8 ring + register WFrag<Q4_K> (44.0 KB smem -> 2 CTAs/SM = 512 threads/SM, 1 barrier/slab!).
+template <int NT, int WARPS>
+__device__ __forceinline__ void tile_range_q4k_act_async(const uint8_t* const (&rows)[2],
+                                                         const uint16_t* const (&drows)[2], int n_sb, int sb0, int sb1,
+                                                         int K, const int8_t* __restrict__ xq,
+                                                         const float2* __restrict__ xds, int t0, int nt, uint8_t* smem,
+                                                         float (&acc)[NT][4]) {
+    constexpr size_t kActDsOff = static_cast<size_t>(8 * NT) * kSlabStride;
+    constexpr size_t kActBytes = smem_bytes(NT);
+
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[n][i] = 0.0f;
+    }
+    if (sb0 >= sb1) return;
+
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int g        = lane >> 2;
+    const int t        = lane & 3;
+    const int n_active = (nt + 7) >> 3;
+
+    stage_act_q8_async<NT, WARPS>(t0, nt, xq, xds, K, sb0, reinterpret_cast<int8_t*>(smem),
+                                  reinterpret_cast<float2*>(smem + kActDsOff));
+    cp_async_commit();
+
+    for (int sb = sb0; sb < sb1; ++sb) {
+        const bool     odd      = ((sb - sb0) & 1) != 0;
+        uint8_t* const act_cur  = smem + (odd ? kActBytes : 0);
+        uint8_t* const act_next = smem + (odd ? 0 : kActBytes);
+
+        cp_async_wait<0>();
+        __syncthreads();
+
+        if (sb + 1 < sb1) {
+            stage_act_q8_async<NT, WARPS>(t0, nt, xq, xds, K, sb + 1, reinterpret_cast<int8_t*>(act_next),
+                                          reinterpret_cast<float2*>(act_next + kActDsOff));
+            cp_async_commit();
+        }
+
+        WFrag<GGML_TYPE_Q4_K> w;
+        w.load(rows[0], rows[1], drows[0], drows[1], sb, n_sb, t);
+        const Slab x{reinterpret_cast<const int8_t*>(act_cur), reinterpret_cast<const float2*>(act_cur + kActDsOff)};
+        w.template mma<NT>(x, n_active, g, t, acc);
+    }
 }
 
 } // namespace glimmer::mmq

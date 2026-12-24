@@ -49,6 +49,9 @@ struct DFlashStepParams {
     int32_t  anchor_token = 0;
     float    temp         = 0.0f;
     uint64_t df_seed      = 0;
+    int32_t  top_k        = 0;
+    float    top_p        = 1.0f;
+    float    min_p        = 0.0f;
 };
 
 struct DFlashLayerWeights {
@@ -91,6 +94,11 @@ public:
     // into DFlash's 5-layer SWA-2048 KV ring at positions [pos0 .. pos0 + n_tokens - 1].
     void inject(const float* d_target_feats, int pos0, int n_tokens, cudaStream_t stream);
 
+    // CUDA-Graph-capturable feature injection reading pos0 strictly from device memory (n_tokens <= max_inject_).
+    // When d_accepted != nullptr (speculative verify block), only accepted prefix positions are written to the KV ring.
+    void inject_dev(const float* d_target_feats, const int32_t* d_pos, int n_tokens, cudaStream_t stream,
+                    const uint8_t* d_accepted = nullptr);
+
     // Run 1 DFlash-2 block-diffusion draft step of size B = n_draft + 1 at [pos0 .. pos0 + B - 1]:
     // Writes d_draft_ids[0..n_draft] (with [0] = anchor_token and [1..n_draft] = predicted draft tokens).
     // When sample == true, also writes per-step top-K candidate IDs [n_draft, top_k] and probabilities [n_draft, top_k]
@@ -108,6 +116,7 @@ private:
     template <typename T>
     T*    alloc_as(size_t n);
     ActQ8 alloc_q8(size_t n);
+    void  cleanup() noexcept;
 
     DFlashConfig                    c_;
     int                             device_     = 0;
@@ -131,6 +140,7 @@ private:
     // Inject scratch (up to max_inject_ tokens)
     ActQ8                           fc_in_q8_;
     float*                          inp_g_       = nullptr; // [max_inject, E]
+    uint16_t*                       inp_g_bf16_  = nullptr; // lazy [max_inject, E] when K/V weights are BF16
     ActQ8                           inp_g_q8_;
     float*                          inj_k_       = nullptr; // [max_inject, kv_dim]
     float*                          inj_v_       = nullptr; // [max_inject, kv_dim]

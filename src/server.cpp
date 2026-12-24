@@ -9,10 +9,13 @@
 #include "chat.h"
 #include "common.h"
 #include "engine.h"
+#include "gguf.h"
 #include "json.h"
 #include "sample.h"
 #include "tokenizer.h"
 #include "vision.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string_view>
@@ -76,6 +80,10 @@ void send_json(SOCKET sock, int status, const char* status_text, const Json& bod
                           status, status_text, b.size(), kCors) +
                        b);
 }
+
+struct ServerRuntimeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 void send_error(SOCKET sock, int status, const char* status_text, const std::string& msg,
                 const char* type = "invalid_request_error") {
@@ -298,14 +306,14 @@ Json make_usage(int prompt_tokens, int cached_tokens, int completion_tokens) {
     return u;
 }
 
-Json tool_calls_to_json(const std::vector<ParsedToolCall>& tcs, bool streaming) {
+Json tool_calls_to_json(const std::vector<ParsedToolCall>& tcs, bool streaming, size_t index_offset = 0) {
     Json arr = Json::array();
     for (size_t i = 0; i < tcs.size(); ++i) {
         Json fn = Json::object();
         fn.set("name", tcs[i].name);
         fn.set("arguments", tcs[i].arguments_json);
         Json item = Json::object();
-        if (streaming) item.set("index", static_cast<int64_t>(i));
+        if (streaming) item.set("index", static_cast<int64_t>(index_offset + i));
         item.set("id", tcs[i].id);
         item.set("type", "function");
         item.set("function", std::move(fn));
@@ -315,48 +323,408 @@ Json tool_calls_to_json(const std::vector<ParsedToolCall>& tcs, bool streaming) 
 }
 
 struct ServerState {
-    Engine&               engine;
-    const Tokenizer&      tok;
-    VisionEncoder*        vision = nullptr;
-    ServerConfig          cfg;
-    std::mutex            mu;
+    const GgufFile&        gguf;
+    const GlimmerConfig&   model_cfg;
+    const Tokenizer&       tok;
+    Engine::Options        base_eopt;
+    std::string            mmproj_path;
+    VisionEncoder::Options vopt;
+    ServerConfig           cfg;
+
+    std::unique_ptr<Engine>        engine;
+    std::unique_ptr<VisionEncoder> vision;
+    std::mutex                     mu;        // guards engine load/switch/unload/inference
+    std::mutex                     vision_mu; // guards vision load/unload/encode
+
     std::atomic<uint64_t> req_seq{0};
     std::mt19937_64       rng{std::random_device{}()};
+
+    std::atomic<uint32_t> used_dev_mask{0};
+    std::atomic<int>      active_requests{0};
+    std::atomic<int64_t>  last_activity_ms{0};
+
+    // Lock-free telemetry snapshots so GET /health responds immediately even during hot-load or decode.
+    std::atomic<bool>     engine_loaded{false};
+    std::atomic<bool>     engine_loading{false};
+    std::atomic<bool>     vision_loaded{false};
+    std::atomic<int>      active_ctx{262144};
+    std::atomic<bool>     active_kv_q8{false};
+    std::atomic<bool>     active_dual_gpu{false};
+    std::atomic<uint32_t> active_split_layer{0};
+    std::atomic<bool>     active_dflash{false};
+    std::atomic<bool>     active_ram_cache_fp8{false};
+    std::atomic<int>      active_vision_dev{-1};
+    std::atomic<int>      active_vision_max_tokens{4096};
+    std::atomic<uint64_t> ram_cache_cap_bytes{0};
+    std::atomic<uint64_t> ram_cache_used_bytes{0};
+    std::atomic<uint64_t> ram_cache_sessions{0};
+    std::atomic<uint64_t> ram_cache_hits{0};
+    std::atomic<uint64_t> ram_cache_saves{0};
+
+    ServerState(const GgufFile& g, const GlimmerConfig& mc, const Tokenizer& t, const Engine::Options& eo,
+                const std::string& mp, const VisionEncoder::Options& vo, const ServerConfig& sc)
+        : gguf(g), model_cfg(mc), tok(t), base_eopt(eo), mmproj_path(mp), vopt(vo), cfg(sc) {
+        active_ctx.store(eo.max_ctx);
+        active_kv_q8.store(eo.kv_q8);
+        active_dflash.store(!eo.dflash_path.empty());
+        active_ram_cache_fp8.store(eo.ram_cache_fp8 && !eo.kv_q8);
+        active_vision_max_tokens.store(vo.max_tokens);
+        ram_cache_cap_bytes.store(eo.ram_cache_gb > 0.0 ? static_cast<uint64_t>(eo.ram_cache_gb * kGiB) : 0ull);
+    }
 };
 
-void handle_health(SOCKET sock, ServerState& st) {
-    Json j = Json::object();
-    j.set("status", "ok");
-    j.set("loaded", true);
-    j.set("model", st.cfg.alias);
-    j.set("ctx", st.engine.max_ctx());
-    j.set("kv", st.engine.kv_q8() ? "q8_0" : "fp16");
-    j.set("dual_gpu", st.engine.is_dual_gpu());
-    j.set("split_layer", static_cast<int64_t>(st.engine.split_layer()));
-    j.set("dflash", st.engine.has_dflash());
-    j.set("vision", st.vision != nullptr);
-    if (st.vision != nullptr) {
-        j.set("vision_device", st.vision->device());
-        j.set("vision_max_tokens", st.vision->max_tokens());
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(clock::now().time_since_epoch()).count();
+}
+
+void touch_activity(ServerState& st) {
+    st.last_activity_ms.store(now_ms(), std::memory_order_relaxed);
+}
+
+struct ActiveRequestGuard {
+    ServerState& st;
+    explicit ActiveRequestGuard(ServerState& s) : st(s) {
+        st.active_requests.fetch_add(1, std::memory_order_acq_rel);
+        touch_activity(st);
     }
-    j.set("ram_cache_gb", static_cast<double>(st.engine.ram_cache_cap_bytes()) / kGiB);
-    j.set("ram_cache_used_mb", static_cast<double>(st.engine.ram_cache_used_bytes()) / (1024.0 * 1024.0));
-    j.set("ram_cache_sessions", static_cast<int64_t>(st.engine.ram_cache_sessions()));
-    j.set("ram_cache_hits", static_cast<int64_t>(st.engine.ram_cache_hits()));
-    j.set("ram_cache_saves", static_cast<int64_t>(st.engine.ram_cache_saves()));
+    ~ActiveRequestGuard() {
+        touch_activity(st);
+        st.active_requests.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
+void sync_engine_telemetry_locked(ServerState& st) {
+    if (st.engine) {
+        st.engine_loaded.store(true);
+        st.active_ctx.store(st.engine->max_ctx());
+        st.active_kv_q8.store(st.engine->kv_q8());
+        st.active_dual_gpu.store(st.engine->is_dual_gpu());
+        st.active_split_layer.store(st.engine->split_layer());
+        st.active_dflash.store(st.engine->has_dflash());
+        st.active_ram_cache_fp8.store(st.engine->ram_cache_fp8());
+        st.ram_cache_cap_bytes.store(st.engine->ram_cache_cap_bytes());
+        st.ram_cache_used_bytes.store(st.engine->ram_cache_used_bytes());
+        st.ram_cache_sessions.store(st.engine->ram_cache_sessions());
+        st.ram_cache_hits.store(st.engine->ram_cache_hits());
+        st.ram_cache_saves.store(st.engine->ram_cache_saves());
+    } else {
+        st.engine_loaded.store(false);
+        st.active_ctx.store(st.base_eopt.max_ctx);
+        st.active_kv_q8.store(st.base_eopt.kv_q8);
+        st.active_dual_gpu.store(false);
+        st.active_split_layer.store(0);
+        st.active_dflash.store(!st.base_eopt.dflash_path.empty());
+        st.active_ram_cache_fp8.store(st.base_eopt.ram_cache_fp8 && !st.base_eopt.kv_q8);
+        st.ram_cache_used_bytes.store(0);
+        st.ram_cache_sessions.store(0);
+    }
+}
+
+void sync_vision_telemetry_locked(ServerState& st) {
+    if (st.vision) {
+        st.vision_loaded.store(true);
+        st.active_vision_dev.store(st.vision->device());
+        st.active_vision_max_tokens.store(st.vision->max_tokens());
+    } else {
+        st.vision_loaded.store(false);
+        st.active_vision_dev.store(-1);
+        st.active_vision_max_tokens.store(st.vopt.max_tokens);
+    }
+}
+
+struct EngineProfile {
+    int  max_ctx = 262144;
+    bool kv_q8   = false;
+};
+
+struct AutoCtxModelIds {
+    std::string id_256k;
+    std::string id_512k;
+};
+
+AutoCtxModelIds resolve_auto_ctx_ids(const ServerState& st) {
+    const std::string& alias = st.cfg.alias;
+    const std::string  lo    = lower_str(alias);
+    if (lo.size() > 5 && lo.compare(lo.size() - 5, 5, "-512k") == 0) {
+        return {alias.substr(0, alias.size() - 5), alias};
+    }
+    if (lo.size() > 5 && lo.compare(lo.size() - 5, 5, "-256k") == 0) {
+        return {alias, alias.substr(0, alias.size() - 5) + "-512K"};
+    }
+    if (st.base_eopt.max_ctx >= 524288) {
+        return {alias + "-256K", alias};
+    }
+    return {alias, alias + "-512K"};
+}
+
+EngineProfile resolve_engine_profile(const ServerState& st, const std::string& req_model) {
+    EngineProfile p{st.base_eopt.max_ctx, st.base_eopt.kv_q8};
+    if (!st.cfg.auto_switch_ctx || req_model.empty()) return p;
+    const AutoCtxModelIds ids = resolve_auto_ctx_ids(st);
+    const std::string     lo  = lower_str(req_model);
+    if (lo == lower_str(ids.id_256k) || lo == "muse-glimmer-1.5-30b") {
+        p.max_ctx = 262144;
+        p.kv_q8   = false;
+    } else if (lo == lower_str(ids.id_512k) || lo == "muse-glimmer-1.5-30b-512k") {
+        p.max_ctx = 524288;
+        p.kv_q8   = true;
+    } else {
+        const size_t p256 = lo.rfind("256k");
+        const size_t p512 = lo.rfind("512k");
+        if (p512 != std::string::npos && (p256 == std::string::npos || p512 > p256)) {
+            p.max_ctx = 524288;
+            p.kv_q8   = true;
+        } else if (p256 != std::string::npos) {
+            p.max_ctx = 262144;
+            p.kv_q8   = false;
+        }
+    }
+    return p;
+}
+
+void reset_cuda_mask(uint32_t mask) {
+    for (int dev = 0; dev < 32; ++dev) {
+        if ((mask & (1u << dev)) != 0) {
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                cudaDeviceSynchronize();
+                cudaDeviceReset();
+            }
+        }
+    }
+}
+
+Engine& ensure_engine_locked(ServerState& st, const std::string& req_model = {}) {
+    const EngineProfile want = resolve_engine_profile(st, req_model);
+    if (st.engine && st.engine->max_ctx() == want.max_ctx && st.engine->kv_q8() == want.kv_q8) {
+        return *st.engine;
+    }
+
+    const bool switching = (st.engine != nullptr);
+    if (switching) {
+        std::fprintf(stderr, "[server] switching engine profile (%dK %s -> %dK %s)...\n",
+                     st.engine->max_ctx() / 1024, st.engine->kv_q8() ? "q8_0" : "fp16", want.max_ctx / 1024,
+                     want.kv_q8 ? "q8_0" : "fp16");
+        std::fflush(stderr);
+        st.engine.reset();
+        sync_engine_telemetry_locked(st);
+    }
+
+    Engine::Options opts = st.base_eopt;
+    opts.max_ctx         = want.max_ctx;
+    opts.kv_q8           = want.kv_q8;
+
+    uint32_t touch_bits = (opts.dev_main >= 0 && opts.dev_main < 32) ? (1u << opts.dev_main) : 0u;
+    int      n_dev      = 0;
+    if (opts.split != 0 && cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 1 && opts.dev_early >= 0 &&
+        opts.dev_early < 32) {
+        touch_bits |= (1u << opts.dev_early);
+    }
+    st.used_dev_mask.fetch_or(touch_bits);
+
+    st.engine_loading.store(true);
+    const auto t0 = clock::now();
+    try {
+        st.engine = std::make_unique<Engine>(st.gguf, st.model_cfg, opts);
+    } catch (const std::exception& e) {
+        st.engine_loading.store(false);
+        sync_engine_telemetry_locked(st);
+        std::unique_lock<std::mutex> vlk(st.vision_mu, std::try_to_lock);
+        if (vlk.owns_lock()) {
+            const uint32_t keep = (st.vision && st.vision->device() >= 0 && st.vision->device() < 32)
+                                      ? (1u << st.vision->device())
+                                      : 0u;
+            const uint32_t prev = st.used_dev_mask.exchange(keep);
+            reset_cuda_mask(prev & ~keep);
+        }
+        throw ServerRuntimeError(e.what());
+    } catch (...) {
+        st.engine_loading.store(false);
+        sync_engine_telemetry_locked(st);
+        std::unique_lock<std::mutex> vlk(st.vision_mu, std::try_to_lock);
+        if (vlk.owns_lock()) {
+            const uint32_t keep = (st.vision && st.vision->device() >= 0 && st.vision->device() < 32)
+                                      ? (1u << st.vision->device())
+                                      : 0u;
+            const uint32_t prev = st.used_dev_mask.exchange(keep);
+            reset_cuda_mask(prev & ~keep);
+        }
+        throw ServerRuntimeError("engine load failed");
+    }
+    st.engine_loading.store(false);
+
+    uint32_t dev_bits = 1u << opts.dev_main;
+    if (st.engine->is_dual_gpu()) dev_bits |= (1u << opts.dev_early);
+    st.used_dev_mask.fetch_or(dev_bits);
+
+    sync_engine_telemetry_locked(st);
+    touch_activity(st);
+
+    const double secs = ms_since(t0) / 1000.0;
+    std::fprintf(stderr,
+                 "Loaded %s (%u layers: %u SWA + %u Global, H=%u, FF=%u, V=%u) in %.2f s\n"
+                 "  Placement: split=%u (%s), ctx=%d, kv=%s, swa_ring=%d, host_embd=%.2f GiB\n"
+                 "  GPU 0: weights=%.2f GiB, kv=%.2f GiB | GPU 1: weights=%.2f GiB, kv=%.2f GiB\n",
+                 st.model_cfg.name.empty() ? st.cfg.alias.c_str() : st.model_cfg.name.c_str(), st.model_cfg.n_layer,
+                 st.model_cfg.n_swa_layers(), st.model_cfg.n_global_layers(), st.model_cfg.n_embd, st.model_cfg.n_ff,
+                 st.model_cfg.n_vocab, secs, st.engine->split_layer(),
+                 st.engine->is_dual_gpu() ? "GPU1(early)->GPU0(late+head)" : "GPU0-only", st.engine->max_ctx(),
+                 st.engine->kv_q8() ? "q8_0" : "fp16", st.engine->swa_ring(),
+                 st.engine->host_embd_bytes() / kGiB, st.engine->weight_bytes(0) / kGiB, st.engine->kv_bytes(0) / kGiB,
+                 st.engine->weight_bytes(1) / kGiB, st.engine->kv_bytes(1) / kGiB);
+    if (st.engine->has_dflash()) {
+        std::fprintf(stderr, "  DFlash-2: weights=%.2f GiB, kv=%.2f GiB, n_draft=%d\n",
+                     st.engine->dflash_weight_bytes() / kGiB, st.engine->dflash_kv_bytes() / kGiB,
+                     st.engine->dflash_n_draft());
+    }
+    if (st.engine->ram_cache_cap_bytes() > 0) {
+        std::fprintf(stderr, "  RAM KV pool: %.1f GiB max (4 x 16 MiB pinned DMA%s)\n",
+                     st.engine->ram_cache_cap_bytes() / kGiB,
+                     st.engine->ram_cache_fp8() ? ", fp8-compressed" : "");
+    }
+    std::fflush(stderr);
+    return *st.engine;
+}
+
+VisionEncoder& ensure_vision_locked(ServerState& st) {
+    if (st.vision) return *st.vision;
+    if (st.mmproj_path.empty()) {
+        throw std::runtime_error("vision input received, but server was started without --mmproj");
+    }
+    uint32_t vtouch = 0u;
+    if (st.vopt.device >= 0 && st.vopt.device < 32) {
+        vtouch = (1u << st.vopt.device);
+    } else {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 0) {
+            for (int d = 0; d < std::min(n_dev, 32); ++d) vtouch |= (1u << d);
+        } else {
+            vtouch = 1u;
+        }
+    }
+    st.used_dev_mask.fetch_or(vtouch);
+    try {
+        st.vision = std::make_unique<VisionEncoder>(st.mmproj_path, st.vopt);
+    } catch (const std::exception& e) {
+        sync_vision_telemetry_locked(st);
+        std::unique_lock<std::mutex> elk(st.mu, std::try_to_lock);
+        if (elk.owns_lock() && !st.engine) {
+            reset_cuda_mask(st.used_dev_mask.exchange(0));
+        }
+        throw ServerRuntimeError(e.what());
+    } catch (...) {
+        sync_vision_telemetry_locked(st);
+        std::unique_lock<std::mutex> elk(st.mu, std::try_to_lock);
+        if (elk.owns_lock() && !st.engine) {
+            reset_cuda_mask(st.used_dev_mask.exchange(0));
+        }
+        throw ServerRuntimeError("vision encoder load failed");
+    }
+    st.used_dev_mask.fetch_or(1u << st.vision->device());
+    sync_vision_telemetry_locked(st);
+    touch_activity(st);
+    std::fprintf(stderr, "  Vision: GPU %d, weights=%.2f GiB, %d layers, max_tokens=%d (loaded in %.2f s)\n",
+                 st.vision->device(), st.vision->vram_bytes() / kGiB, st.vision->n_layers(), st.vision->max_tokens(),
+                 st.vision->load_seconds());
+    std::fflush(stderr);
+    return *st.vision;
+}
+
+bool unload_all_locked(ServerState& st, const std::string& reason) {
+    const bool     had_engine = (st.engine != nullptr);
+    const bool     had_vision = (st.vision != nullptr);
+    const uint32_t prev_mask  = st.used_dev_mask.load();
+    if (!had_engine && !had_vision && prev_mask == 0) return false;
+
+    st.engine.reset();
+    st.vision.reset();
+    sync_engine_telemetry_locked(st);
+    sync_vision_telemetry_locked(st);
+
+    const uint32_t mask = st.used_dev_mask.exchange(0);
+    reset_cuda_mask(mask);
+
+    std::fprintf(stderr, "[server] unloaded%s%s%s (%s; VRAM freed)\n", had_engine ? " engine" : "",
+                 had_vision ? " vision" : "", (!had_engine && !had_vision) ? " cuda-ctx" : "", reason.c_str());
+    std::fflush(stderr);
+    return true;
+}
+
+void handle_health(SOCKET sock, ServerState& st) {
+    const bool loaded = st.engine_loaded.load();
+    const bool vis    = st.vision_loaded.load();
+    Json       j      = Json::object();
+    j.set("status", "ok");
+    j.set("loaded", loaded);
+    j.set("loading", st.engine_loading.load());
+    j.set("lazy", st.cfg.lazy);
+    j.set("idle_unload_sec", st.cfg.idle_unload_sec);
+    j.set("auto_switch_ctx", st.cfg.auto_switch_ctx);
+    const int cur_ctx = st.active_ctx.load();
+    if (st.cfg.auto_switch_ctx) {
+        const AutoCtxModelIds ids = resolve_auto_ctx_ids(st);
+        j.set("model", cur_ctx >= 524288 ? ids.id_512k : ids.id_256k);
+    } else {
+        j.set("model", st.cfg.alias);
+    }
+    j.set("ctx", cur_ctx);
+    j.set("kv", st.active_kv_q8.load() ? "q8_0" : "fp16");
+    j.set("dual_gpu", st.active_dual_gpu.load());
+    j.set("split_layer", static_cast<int64_t>(st.active_split_layer.load()));
+    j.set("dflash", st.active_dflash.load());
+    j.set("vision_configured", !st.mmproj_path.empty());
+    j.set("vision", vis);
+    if (vis) {
+        j.set("vision_device", st.active_vision_dev.load());
+        j.set("vision_max_tokens", st.active_vision_max_tokens.load());
+    }
+    j.set("ram_cache_gb", static_cast<double>(st.ram_cache_cap_bytes.load()) / kGiB);
+    j.set("ram_cache_fp8", st.active_ram_cache_fp8.load());
+    j.set("ram_cache_used_mb", static_cast<double>(st.ram_cache_used_bytes.load()) / (1024.0 * 1024.0));
+    j.set("ram_cache_sessions", static_cast<int64_t>(st.ram_cache_sessions.load()));
+    j.set("ram_cache_hits", static_cast<int64_t>(st.ram_cache_hits.load()));
+    j.set("ram_cache_saves", static_cast<int64_t>(st.ram_cache_saves.load()));
     j.set("reasoning_effort_default", st.cfg.default_reasoning_effort);
+    if (loaded || vis) {
+        const int64_t idle_ms = std::max<int64_t>(0, now_ms() - st.last_activity_ms.load());
+        j.set("idle_seconds", static_cast<double>(idle_ms) / 1000.0);
+    }
+    send_json(sock, 200, "OK", j);
+}
+
+void handle_unload(SOCKET sock, ServerState& st) {
+    bool unloaded = false;
+    {
+        std::scoped_lock lk(st.mu, st.vision_mu);
+        unloaded = unload_all_locked(st, "requested via /unload");
+    }
+    Json j = Json::object();
+    j.set("status", unloaded ? "unloaded" : "already_unloaded");
+    j.set("loaded", false);
+    j.set("vision", false);
     send_json(sock, 200, "OK", j);
 }
 
 void handle_models(SOCKET sock, ServerState& st) {
-    Json m = Json::object();
-    m.set("id", st.cfg.alias);
-    m.set("object", "model");
-    m.set("created", static_cast<int64_t>(std::time(nullptr)));
-    m.set("owned_by", "local");
-    m.set("max_model_len", st.engine.max_ctx());
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    auto          make_m  = [&](const std::string& id, int ctx_len) {
+        Json m = Json::object();
+        m.set("id", id);
+        m.set("object", "model");
+        m.set("created", created);
+        m.set("owned_by", "local");
+        m.set("max_model_len", ctx_len);
+        m.set("context_window", ctx_len);
+        return m;
+    };
+
     Json data = Json::array();
-    data.push(std::move(m));
+    if (st.cfg.auto_switch_ctx) {
+        const AutoCtxModelIds ids = resolve_auto_ctx_ids(st);
+        data.push(make_m(ids.id_256k, 262144));
+        data.push(make_m(ids.id_512k, 524288));
+    } else {
+        data.push(make_m(st.cfg.alias, st.active_ctx.load()));
+    }
     Json root = Json::object();
     root.set("object", "list");
     root.set("data", std::move(data));
@@ -430,7 +798,8 @@ bool is_special_control(const GlimmerConfig& c, int32_t tok, const Tokenizer& to
 }
 
 void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
-    const Json* msgs = get_field(body, "messages");
+    ActiveRequestGuard active_guard(st);
+    const Json*        msgs = get_field(body, "messages");
     if (!msgs || !msgs->is_array()) {
         send_error(sock, 400, "Bad Request", "messages must be an array");
         return;
@@ -452,8 +821,16 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
     }
     const bool extract_reasoning = get_str(body, "reasoning_format", "auto") != "none";
 
-    const std::string prompt_text = render_muse_chat(creq);
-    const auto        raw_ids     = st.tok.encode(prompt_text, true);
+    const std::string   model       = get_str(body, "model", st.cfg.alias);
+    const EngineProfile want_prof   = resolve_engine_profile(st, model);
+    const std::string   prompt_text = render_muse_chat(creq);
+    const auto          raw_ids     = st.tok.encode(prompt_text, true);
+    if (raw_ids.empty() || static_cast<int>(raw_ids.size()) >= want_prof.max_ctx) {
+        send_error(sock, 400, "Bad Request",
+                   strfmt("prompt has %d tokens, exceeding max_ctx %d", static_cast<int>(raw_ids.size()),
+                          want_prof.max_ctx));
+        return;
+    }
 
     // Extract any OpenAI image parts in exact render_muse_chat order
     std::vector<std::string> image_urls;
@@ -487,7 +864,7 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
     bool                    has_mm = false;
 
     if (!image_urls.empty()) {
-        if (st.vision == nullptr) {
+        if (st.mmproj_path.empty()) {
             send_error(sock, 400, "Bad Request",
                        "vision input received, but server was started without --mmproj");
             return;
@@ -499,18 +876,33 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
             send_error(sock, 500, "Internal Server Error", "tokenizer missing <|patch|> special token");
             return;
         }
-        // Encode images on GPU 1 BEFORE taking st.mu so GPU 1 vision overlaps with GPU 0 text!
-        std::vector<EncodedImage> encoded;
-        encoded.reserve(image_urls.size());
+        // Fetch image bytes outside vision_mu (so slow remote URLs never stall /unload or other vision clients),
+        // then encode on GPU 1 BEFORE taking st.mu so GPU 1 vision overlaps with GPU 0 text!
+        std::vector<std::vector<uint8_t>> raw_images;
+        raw_images.reserve(image_urls.size());
         try {
             for (const std::string& url : image_urls) {
-                encoded.push_back(st.vision->encode_url(url, false));
+                raw_images.push_back(fetch_image_url(url, false));
             }
         } catch (const std::exception& e) {
             send_error(sock, 400, "Bad Request", strfmt("failed to decode/encode image: %s", e.what()));
             return;
         }
-        const int E = static_cast<int>(st.engine.config().n_embd);
+        std::vector<EncodedImage> encoded;
+        encoded.reserve(raw_images.size());
+        try {
+            std::lock_guard<std::mutex> vlock(st.vision_mu);
+            VisionEncoder&              vis = ensure_vision_locked(st);
+            for (const auto& bytes : raw_images) {
+                encoded.push_back(vis.encode_bytes(bytes));
+            }
+        } catch (const ServerRuntimeError&) {
+            throw;
+        } catch (const std::exception& e) {
+            send_error(sock, 400, "Bad Request", strfmt("failed to decode/encode image: %s", e.what()));
+            return;
+        }
+        const int E = static_cast<int>(st.model_cfg.n_embd);
         size_t    total_vis = 0;
         for (const EncodedImage& im : encoded) {
             if (im.proj_dim != E) {
@@ -557,34 +949,40 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
         prompt_ids = raw_ids;
     }
 
-    const int n_prompt = static_cast<int>(prompt_ids.size());
-    if (n_prompt >= st.engine.max_ctx()) {
-        send_error(sock, 400, "Bad Request",
-                   strfmt("prompt has %d tokens, exceeding max_ctx %d", n_prompt, st.engine.max_ctx()));
-        return;
-    }
-
-    const bool stream = get_bool(body, "stream", false);
+    const int  n_prompt = static_cast<int>(prompt_ids.size());
+    const bool stream   = get_bool(body, "stream", false);
     bool       include_usage = false;
     if (const Json* so = get_field(body, "stream_options"); so && so->is_object()) {
         include_usage = get_bool(*so, "include_usage", false);
     }
 
-    int max_tokens = static_cast<int>(get_num(body, "max_completion_tokens", get_num(body, "max_tokens", -1)));
-    const int avail = st.engine.max_ctx() - n_prompt;
-    if (max_tokens <= 0 || max_tokens > avail) max_tokens = avail;
+    const int         req_max_tokens = static_cast<int>(get_num(body, "max_completion_tokens", get_num(body, "max_tokens", -1)));
+    const auto        stops          = parse_stops(body);
+    const std::string req_id         = strfmt("chatcmpl-glimmer-%llu", ++st.req_seq);
+    const int64_t     created        = static_cast<int64_t>(std::time(nullptr));
 
-    const auto        stops   = parse_stops(body);
-    const std::string req_id  = strfmt("chatcmpl-glimmer-%llu", ++st.req_seq);
-    const int64_t     created = static_cast<int64_t>(std::time(nullptr));
-    const std::string model   = get_str(body, "model", st.cfg.alias);
+    if (n_prompt <= 0 || n_prompt >= want_prof.max_ctx) {
+        send_error(sock, 400, "Bad Request",
+                   strfmt("prompt has %d tokens, exceeding max_ctx %d", n_prompt, want_prof.max_ctx));
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(st.mu);
-    const SampleParams          sp     = parse_sample(body, st.cfg, st.rng);
-    const bool                  greedy = sp.temperature <= 0.0f;
+    Engine&                     eng = ensure_engine_locked(st, model);
+    if (n_prompt >= eng.max_ctx()) {
+        send_error(sock, 400, "Bad Request",
+                   strfmt("prompt has %d tokens, exceeding max_ctx %d", n_prompt, eng.max_ctx()));
+        return;
+    }
+    const int avail      = eng.max_ctx() - n_prompt;
+    int       max_tokens = req_max_tokens;
+    if (max_tokens <= 0 || max_tokens > avail) max_tokens = avail;
 
-    const auto t_pre0 = clock::now();
-    const int  cached = st.engine.prefill(prompt_ids, nullptr, false, nullptr, has_mm ? &mm_input : nullptr);
+    const SampleParams sp     = parse_sample(body, st.cfg, st.rng);
+    const bool         greedy = sp.temperature <= 0.0f;
+
+    const auto   t_pre0 = clock::now();
+    const int    cached = eng.prefill(prompt_ids, nullptr, false, nullptr, has_mm ? &mm_input : nullptr);
     const double pre_ms = ms_since(t_pre0);
 
     EventStream sse(sock);
@@ -609,9 +1007,10 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
 
     MuseStreamParser parser(!creq.enable_thinking, extract_reasoning);
     Utf8StreamBuf    u8_reason, u8_content;
-    std::string      finish_reason = "length";
-    int              n_gen         = 0;
-    const auto       t_dec0        = clock::now();
+    std::string      finish_reason       = "length";
+    int              n_gen               = 0;
+    size_t           streamed_tool_calls = 0;
+    const auto       t_dec0              = clock::now();
 
     auto emit_delta = [&](const MuseDelta& d) {
         if (!stream) return;
@@ -621,7 +1020,10 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
         Json delta = Json::object();
         if (!r_txt.empty()) delta.set("reasoning_content", r_txt);
         if (!c_txt.empty()) delta.set("content", c_txt);
-        if (!d.tool_calls.empty()) delta.set("tool_calls", tool_calls_to_json(d.tool_calls, true));
+        if (!d.tool_calls.empty()) {
+            delta.set("tool_calls", tool_calls_to_json(d.tool_calls, true, streamed_tool_calls));
+            streamed_tool_calls += d.tool_calls.size();
+        }
         Json ch = Json::object();
         ch.set("index", 0);
         ch.set("delta", std::move(delta));
@@ -637,16 +1039,16 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
         sse.send(chunk);
     };
 
-    int32_t              tok = st.engine.sample_current(sp, greedy);
+    int32_t              tok = eng.sample_current(sp, greedy);
     std::vector<int32_t> batch_toks;
-    st.engine.reset_dflash_stats();
+    eng.reset_dflash_stats();
     auto                 emit_tok = [&](int32_t t) -> bool {
-        if (is_stop_token(st.engine.config(), t)) {
+        if (is_stop_token(eng.config(), t)) {
             finish_reason = "stop";
             return false;
         }
         ++n_gen;
-        const bool         is_sp = is_special_control(st.engine.config(), t, st.tok);
+        const bool         is_sp = is_special_control(eng.config(), t, st.tok);
         const std::string& piece = st.tok.token_bytes(t);
         const MuseDelta    delta = parser.feed(piece, is_sp);
         emit_delta(delta);
@@ -662,8 +1064,8 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
     };
 
     while (emit_tok(tok)) {
-        if (st.engine.has_dflash()) {
-            st.engine.step_dflash(tok, sp, greedy, batch_toks);
+        if (eng.has_dflash()) {
+            eng.step_dflash(tok, sp, greedy, batch_toks);
             bool keep_going = true;
             for (size_t i = 0; i + 1 < batch_toks.size(); ++i) {
                 if (!emit_tok(batch_toks[i])) {
@@ -674,9 +1076,11 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
             if (!keep_going) break;
             tok = batch_toks.back();
         } else {
-            tok = st.engine.step_and_sample(tok, sp, greedy);
+            tok = eng.step_and_sample(tok, sp, greedy);
         }
     }
+
+    sync_engine_telemetry_locked(st);
 
     const MuseDelta tail = parser.finish();
     emit_delta(tail);
@@ -686,18 +1090,18 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
 
     const double dec_ms  = ms_since(t_dec0);
     const int    new_tok = n_prompt - cached;
-    if (st.engine.has_dflash() && st.engine.dflash_steps() > 0) {
+    if (eng.has_dflash() && eng.dflash_steps() > 0) {
         const double avg_tok =
-            static_cast<double>(st.engine.dflash_accepted() + st.engine.dflash_steps()) / st.engine.dflash_steps();
-        const double acc_pct = st.engine.dflash_drafted() > 0
-                                   ? 100.0 * static_cast<double>(st.engine.dflash_accepted()) / st.engine.dflash_drafted()
+            static_cast<double>(eng.dflash_accepted() + eng.dflash_steps()) / eng.dflash_steps();
+        const double acc_pct = eng.dflash_drafted() > 0
+                                   ? 100.0 * static_cast<double>(eng.dflash_accepted()) / eng.dflash_drafted()
                                    : 0.0;
         std::fprintf(stderr,
                      "[chat] prompt=%d (cached=%d, new=%d in %.1f ms = %.1f t/s) gen=%d in %.1f ms (%.2f t/s) "
                      "dflash=(%llu steps, %.2f tok/step, %.1f%% acc) finish=%s\n",
                      n_prompt, cached, new_tok, pre_ms, new_tok > 0 && pre_ms > 0 ? new_tok * 1000.0 / pre_ms : 0.0,
                      n_gen, dec_ms, n_gen > 0 && dec_ms > 0 ? n_gen * 1000.0 / dec_ms : 0.0,
-                     static_cast<unsigned long long>(st.engine.dflash_steps()), avg_tok, acc_pct,
+                     static_cast<unsigned long long>(eng.dflash_steps()), avg_tok, acc_pct,
                      finish_reason.c_str());
     } else {
         std::fprintf(stderr,
@@ -705,6 +1109,7 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
                      n_prompt, cached, new_tok, pre_ms, new_tok > 0 && pre_ms > 0 ? new_tok * 1000.0 / pre_ms : 0.0,
                      n_gen, dec_ms, n_gen > 0 && dec_ms > 0 ? n_gen * 1000.0 / dec_ms : 0.0, finish_reason.c_str());
     }
+    std::fflush(stderr);
 
     if (stream) {
         if (sse.alive()) {
@@ -767,32 +1172,41 @@ void handle_chat(SOCKET sock, ServerState& st, const Json& body) {
 }
 
 void handle_completions(SOCKET sock, ServerState& st, const Json& body) {
-    const std::string prompt_text = get_str(body, "prompt", "");
+    ActiveRequestGuard   active_guard(st);
+    const std::string    prompt_text = get_str(body, "prompt", "");
     std::vector<int32_t> prompt_ids;
-    if (get_bool(body, "add_bos", true)) prompt_ids.push_back(st.engine.config().bos_token_id);
+    if (get_bool(body, "add_bos", true)) prompt_ids.push_back(st.model_cfg.bos_token_id);
     st.tok.encode_append(prompt_text, true, prompt_ids);
-    const int n_prompt = static_cast<int>(prompt_ids.size());
-    if (n_prompt <= 0 || n_prompt >= st.engine.max_ctx()) {
+    const int  n_prompt       = static_cast<int>(prompt_ids.size());
+    const bool stream         = get_bool(body, "stream", false);
+    const int  req_max_tokens = static_cast<int>(get_num(body, "max_tokens", 256));
+
+    const auto          stops     = parse_stops(body);
+    const std::string   req_id    = strfmt("cmpl-glimmer-%llu", ++st.req_seq);
+    const int64_t       created   = static_cast<int64_t>(std::time(nullptr));
+    const std::string   model     = get_str(body, "model", st.cfg.alias);
+    const EngineProfile want_prof = resolve_engine_profile(st, model);
+    if (n_prompt <= 0 || n_prompt >= want_prof.max_ctx) {
         send_error(sock, 400, "Bad Request",
-                   strfmt("prompt has %d tokens (max_ctx %d)", n_prompt, st.engine.max_ctx()));
+                   strfmt("prompt has %d tokens (max_ctx %d)", n_prompt, want_prof.max_ctx));
         return;
     }
 
-    const bool stream = get_bool(body, "stream", false);
-    int        max_tokens = static_cast<int>(get_num(body, "max_tokens", 256));
-    const int  avail      = st.engine.max_ctx() - n_prompt;
+    std::lock_guard<std::mutex> lock(st.mu);
+    Engine&                     eng = ensure_engine_locked(st, model);
+    if (n_prompt <= 0 || n_prompt >= eng.max_ctx()) {
+        send_error(sock, 400, "Bad Request",
+                   strfmt("prompt has %d tokens (max_ctx %d)", n_prompt, eng.max_ctx()));
+        return;
+    }
+    const int avail      = eng.max_ctx() - n_prompt;
+    int       max_tokens = req_max_tokens;
     if (max_tokens <= 0 || max_tokens > avail) max_tokens = avail;
 
-    const auto        stops   = parse_stops(body);
-    const std::string req_id  = strfmt("cmpl-glimmer-%llu", ++st.req_seq);
-    const int64_t     created = static_cast<int64_t>(std::time(nullptr));
-    const std::string model   = get_str(body, "model", st.cfg.alias);
+    const SampleParams sp     = parse_sample(body, st.cfg, st.rng);
+    const bool         greedy = sp.temperature <= 0.0f;
 
-    std::lock_guard<std::mutex> lock(st.mu);
-    const SampleParams          sp     = parse_sample(body, st.cfg, st.rng);
-    const bool                  greedy = sp.temperature <= 0.0f;
-
-    const int cached = st.engine.prefill(prompt_ids);
+    const int   cached = eng.prefill(prompt_ids);
     EventStream sse(sock);
     if (stream && !sse.start()) return;
 
@@ -801,11 +1215,11 @@ void handle_completions(SOCKET sock, ServerState& st, const Json& body) {
     std::string   finish_reason = "length";
     int           n_gen         = 0;
 
-    int32_t              tok = st.engine.sample_current(sp, greedy);
+    int32_t              tok = eng.sample_current(sp, greedy);
     std::vector<int32_t> batch_toks;
-    st.engine.reset_dflash_stats();
+    eng.reset_dflash_stats();
     auto                 emit_raw = [&](int32_t t) -> bool {
-        if (is_stop_token(st.engine.config(), t)) {
+        if (is_stop_token(eng.config(), t)) {
             finish_reason = "stop";
             return false;
         }
@@ -841,8 +1255,8 @@ void handle_completions(SOCKET sock, ServerState& st, const Json& body) {
     };
 
     while (emit_raw(tok)) {
-        if (st.engine.has_dflash()) {
-            st.engine.step_dflash(tok, sp, greedy, batch_toks);
+        if (eng.has_dflash()) {
+            eng.step_dflash(tok, sp, greedy, batch_toks);
             bool keep_going = true;
             for (size_t i = 0; i + 1 < batch_toks.size(); ++i) {
                 if (!emit_raw(batch_toks[i])) {
@@ -853,9 +1267,11 @@ void handle_completions(SOCKET sock, ServerState& st, const Json& body) {
             if (!keep_going) break;
             tok = batch_toks.back();
         } else {
-            tok = st.engine.step_and_sample(tok, sp, greedy);
+            tok = eng.step_and_sample(tok, sp, greedy);
         }
     }
+
+    sync_engine_telemetry_locked(st);
 
     if (stream) {
         if (sse.alive()) {
@@ -915,13 +1331,21 @@ void handle_client(SOCKET sock, ServerState* st) {
                     handle_detokenize(sock, *st, body);
                 } else if (req.path == "/apply-template") {
                     handle_apply_template(sock, *st, body);
+                } else if (req.path == "/unload") {
+                    handle_unload(sock, *st);
                 } else {
                     send_error(sock, 404, "Not Found", "unknown endpoint " + req.path);
                 }
             } else {
                 send_error(sock, 404, "Not Found", "unknown route");
             }
+        } catch (const ServerRuntimeError& e) {
+            std::fprintf(stderr, "[server-err] %s\n", e.what());
+            std::fflush(stderr);
+            send_error(sock, 503, "Service Unavailable", e.what(), "server_error");
         } catch (const std::exception& e) {
+            std::fprintf(stderr, "[server-err] %s\n", e.what());
+            std::fflush(stderr);
             send_error(sock, 400, "Bad Request", e.what());
         }
     }
@@ -930,11 +1354,23 @@ void handle_client(SOCKET sock, ServerState* st) {
 
 } // namespace
 
-int run_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cfg, VisionEncoder* vision) {
+int run_server(const GgufFile& gguf, const GlimmerConfig& model_cfg, const Tokenizer& tok,
+               const Engine::Options& engine_opts, const std::string& mmproj_path,
+               const VisionEncoder::Options& vision_opts, const ServerConfig& cfg) {
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         throw std::runtime_error("WSAStartup failed");
     }
+
+    ServerState st(gguf, model_cfg, tok, engine_opts, mmproj_path, vision_opts, cfg);
+    if (!cfg.lazy) {
+        std::scoped_lock lk(st.mu, st.vision_mu);
+        ensure_engine_locked(st);
+        if (!mmproj_path.empty()) {
+            ensure_vision_locked(st);
+        }
+    }
+
     SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_sock == INVALID_SOCKET) {
         WSACleanup();
@@ -956,10 +1392,39 @@ int run_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cfg, Vi
         throw std::runtime_error(strfmt("failed to bind/listen on %s:%u", cfg.host.c_str(), cfg.port));
     }
 
-    ServerState st{engine, tok, vision, cfg};
-    std::fprintf(stderr, "glimmer server listening on http://%s:%u (model=%s, ctx=%d, kv=%s, split=%u, vision=%s)\n",
-                 cfg.host.c_str(), cfg.port, cfg.alias.c_str(), engine.max_ctx(), engine.kv_q8() ? "q8_0" : "fp16",
-                 engine.split_layer(), vision ? strfmt("GPU%d", vision->device()).c_str() : "off");
+    if (cfg.idle_unload_sec > 0) {
+        std::thread([&st]() {
+            const int64_t limit_ms = static_cast<int64_t>(st.cfg.idle_unload_sec) * 1000;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (st.active_requests.load(std::memory_order_acquire) != 0) continue;
+                if (!st.engine_loaded.load() && !st.vision_loaded.load() && st.used_dev_mask.load() == 0) continue;
+                if (now_ms() - st.last_activity_ms.load(std::memory_order_relaxed) < limit_ms) continue;
+                std::scoped_lock lk(st.mu, st.vision_mu);
+                if (st.active_requests.load(std::memory_order_acquire) != 0) continue;
+                if (!st.engine && !st.vision && st.used_dev_mask.load() == 0) continue;
+                if (now_ms() - st.last_activity_ms.load(std::memory_order_relaxed) < limit_ms) continue;
+                unload_all_locked(st, strfmt("idle %ds", st.cfg.idle_unload_sec));
+            }
+        }).detach();
+    }
+
+    if (cfg.lazy) {
+        std::fprintf(stderr,
+                     "glimmer server listening on http://%s:%u (lazy=on, idle_unload=%ds, auto_ctx=%s, model=%s, "
+                     "ctx=%d, kv=%s, vision=%s)\n",
+                     cfg.host.c_str(), cfg.port, cfg.idle_unload_sec, cfg.auto_switch_ctx ? "on" : "off",
+                     cfg.alias.c_str(), engine_opts.max_ctx, engine_opts.kv_q8 ? "q8_0" : "fp16",
+                     mmproj_path.empty() ? "off" : "lazy");
+    } else {
+        std::fprintf(stderr,
+                     "glimmer server listening on http://%s:%u (model=%s, ctx=%d, kv=%s, split=%u, vision=%s, "
+                     "idle_unload=%ds)\n",
+                     cfg.host.c_str(), cfg.port, cfg.alias.c_str(), st.active_ctx.load(),
+                     st.active_kv_q8.load() ? "q8_0" : "fp16", st.active_split_layer.load(),
+                     st.vision_loaded.load() ? strfmt("GPU%d", st.active_vision_dev.load()).c_str() : "off",
+                     cfg.idle_unload_sec);
+    }
     std::fflush(stderr);
 
     for (;;) {

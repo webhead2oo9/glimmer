@@ -80,11 +80,15 @@ void print_usage() {
                  "  --no-gpu1                Alias for --split 0\n"
                  "  --vram-reserve MB        Headroom left on GPU 0 for auto split (default: 1400)\n"
                  "  --ram-cache-gb F         Host-RAM multi-session KV cache pool in GiB (default: 16 in serve, 0 in CLI)\n"
+                 "  --cache-ram-fp8          8-bit host-RAM KV snapshot compression (100%% FP16 VRAM KV; ~1.9x faster resume, 2x capacity)\n"
                  "  --no-graphs              Disable CUDA Graph capture\n"
                  "  --io-threads N           Unbuffered I/O threads (default: 8)\n"
                  "  --host ADDR              Server bind address (default: 0.0.0.0)\n"
                  "  --port N                 Server port (default: 4860)\n"
                  "  --alias NAME             Model ID reported by /v1/models\n"
+                 "  --lazy                   Start server at 0 MiB VRAM; hot-load on first request\n"
+                 "  --idle-unload SEC        Unload GPU weights & reset CUDA after SEC idle seconds (0 = never)\n"
+                 "  --auto-ctx               Auto-switch 256K FP16 <-> 512K Q8_0 by requested model ID\n"
                  "  --effort LEVEL           Default reasoning_effort: off|low|medium|high|xhigh (default: medium)\n"
                  "  --prompt TEXT            Generate from prompt (chat-formatted unless --raw)\n"
                  "  --raw                    Treat --prompt as raw text (no chat template)\n"
@@ -176,6 +180,8 @@ int main(int argc, char** argv) {
             } else if (a == "--ram-cache-gb") {
                 eopt.ram_cache_gb = std::strtod(need().c_str(), nullptr);
                 ram_set           = true;
+            } else if (a == "--cache-ram-fp8" || a == "--ram-cache-fp8") {
+                eopt.ram_cache_fp8 = true;
             } else if (a == "--no-graphs") {
                 eopt.use_graphs = false;
             } else if (a == "--io-threads") {
@@ -186,6 +192,12 @@ int main(int argc, char** argv) {
                 scfg.port = static_cast<uint16_t>(std::atoi(need().c_str()));
             } else if (a == "--alias") {
                 scfg.alias = need();
+            } else if (a == "--lazy") {
+                scfg.lazy = true;
+            } else if (a == "--idle-unload") {
+                scfg.idle_unload_sec = std::max(0, std::atoi(need().c_str()));
+            } else if (a == "--auto-ctx") {
+                scfg.auto_switch_ctx = true;
             } else if (a == "--effort") {
                 scfg.default_reasoning_effort = need();
             } else if (a == "--prompt") {
@@ -243,7 +255,12 @@ int main(int argc, char** argv) {
         glimmer::GgufFile  gguf(model_path);
         const auto         cfg = glimmer::load_config(gguf);
         glimmer::Tokenizer tok(gguf);
-        glimmer::Engine    engine(gguf, cfg, eopt);
+
+        if (serve_mode) {
+            return glimmer::run_server(gguf, cfg, tok, eopt, mmproj_path, vopt, scfg);
+        }
+
+        glimmer::Engine engine(gguf, cfg, eopt);
 
         std::fprintf(stderr,
                      "Loaded %s (%u layers: %u SWA + %u Global, H=%u, FF=%u, V=%u) in %.2f s\n"
@@ -272,10 +289,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "  Vision: GPU %d, weights=%.2f GiB, %d layers, max_tokens=%d (loaded in %.2f s)\n",
                          vision->device(), vision->vram_bytes() / glimmer::kGiB, vision->n_layers(),
                          vision->max_tokens(), vision->load_seconds());
-        }
-
-        if (serve_mode) {
-            return glimmer::run_server(engine, tok, scfg, vision.get());
         }
 
         if (bench_mode) {

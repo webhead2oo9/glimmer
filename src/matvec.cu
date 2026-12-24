@@ -4,6 +4,7 @@
 #include "cuda_util.h"
 #include "device.cuh"
 #include "ggml_types.h"
+#include "layers.h"
 #include "mmq.cuh"
 #include "quant_dot.cuh"
 
@@ -15,7 +16,7 @@ namespace {
 
 constexpr int kThreads = 256;
 
-// Fused T=1 Q + K + V + Gate projection in ONE launch using high-throughput repacked Chunk<Q4_K> (NR=2, 8 rows/block).
+// Fused T=1 Q + K + V + Gate projection in ONE launch: L=32 Chunk<Q4_K> main + 100%-active Tile512 tail, NR=4 (STACK:0!).
 __global__ void __launch_bounds__(128) matvec_qkvg_q4k_t1_kernel(
     const uint8_t* __restrict__ Wq, const uint16_t* __restrict__ Wqd, const uint8_t* __restrict__ Wk,
     const uint16_t* __restrict__ Wkd, const uint8_t* __restrict__ Wv, const uint16_t* __restrict__ Wvd,
@@ -24,7 +25,7 @@ __global__ void __launch_bounds__(128) matvec_qkvg_q4k_t1_kernel(
     float* __restrict__ yq, float* __restrict__ yk, float* __restrict__ yv, float* __restrict__ yg, int n_chunks) {
     const int       warp = threadIdx.x >> 5;
     const int       lane = threadIdx.x & 31;
-    int64_t         gr   = (static_cast<int64_t>(blockIdx.x) * 4 + warp) * 2;
+    int64_t         gr   = (static_cast<int64_t>(blockIdx.x) * 4 + warp) * 4;
     const uint8_t*  W    = nullptr;
     const uint16_t* Wd   = nullptr;
     float*          y    = nullptr;
@@ -40,23 +41,80 @@ __global__ void __launch_bounds__(128) matvec_qkvg_q4k_t1_kernel(
     }
     if (gr >= rows) return;
 
-    const uint8_t*  row0  = W + static_cast<uint64_t>(gr) * row_bytes;
-    const uint8_t*  row1  = W + static_cast<uint64_t>(gr + 1) * row_bytes;
-    const uint16_t* drow0 = Wd + static_cast<uint64_t>(gr) * d_stride;
-    const uint16_t* drow1 = Wd + static_cast<uint64_t>(gr + 1) * d_stride;
-    float           a0 = 0.0f, a1 = 0.0f;
-    for (int c = lane; c < n_chunks; c += 32) {
-        Chunk<GGML_TYPE_Q4_K> w0, w1;
-        w0.load(row0, drow0, c);
-        w1.load(row1, drow1, c);
-        a0 += w0.dot(xq, xds);
-        a1 += w1.dot(xq, xds);
+    const uint8_t*  row0   = W + static_cast<uint64_t>(gr) * row_bytes;
+    const uint8_t*  row1   = W + static_cast<uint64_t>(gr + 1) * row_bytes;
+    const uint8_t*  row2   = W + static_cast<uint64_t>(gr + 2) * row_bytes;
+    const uint8_t*  row3   = W + static_cast<uint64_t>(gr + 3) * row_bytes;
+    const uint16_t* drow0  = Wd + static_cast<uint64_t>(gr) * d_stride;
+    const uint16_t* drow1  = Wd + static_cast<uint64_t>(gr + 1) * d_stride;
+    const uint16_t* drow2  = Wd + static_cast<uint64_t>(gr + 2) * d_stride;
+    const uint16_t* drow3  = Wd + static_cast<uint64_t>(gr + 3) * d_stride;
+    const int       rem    = n_chunks & 31;
+    const bool      t512   = (rem != 0) && ((rem & 7) == 0);
+    const int       c_main = t512 ? (n_chunks - rem) : n_chunks;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int c = lane; c < c_main; c += 32) {
+        const int    b  = c >> 2;
+        const int    j  = c & 3;
+        const int4*  x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
+        const int4   x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+        const float2 da = xds[b * 8 + 2 * j];
+        const float2 de = xds[b * 8 + 2 * j + 1];
+        {
+            Chunk<GGML_TYPE_Q4_K> w0, w1;
+            w0.load(row0, drow0, c);
+            w1.load(row1, drow1, c);
+            a0 += w0.dot_preloaded(x0, x1, x2, x3, da, de);
+            a1 += w1.dot_preloaded(x0, x1, x2, x3, da, de);
+        }
+        {
+            Chunk<GGML_TYPE_Q4_K> w2, w3;
+            w2.load(row2, drow2, c);
+            w3.load(row3, drow3, c);
+            a2 += w2.dot_preloaded(x0, x1, x2, x3, da, de);
+            a3 += w3.dot_preloaded(x0, x1, x2, x3, da, de);
+        }
+    }
+    if (t512) {
+        const int sb_off = lane >> 4;
+        const int j      = (lane >> 2) & 3;
+        const int part   = lane & 3;
+        const int xq_off = QK_K * sb_off + 64 * j + 8 * part;
+        const int ds_off = 8 * sb_off + 2 * j;
+        const int sb_end = n_chunks >> 2;
+#pragma unroll 1
+        for (int base_sb = (c_main >> 2); base_sb < sb_end; base_sb += 2) {
+            const int8_t* xb    = xq + static_cast<size_t>(base_sb) * QK_K + xq_off;
+            const int2    xl    = *reinterpret_cast<const int2*>(xb);
+            const int2    xh    = *reinterpret_cast<const int2*>(xb + 32);
+            const float2  da    = xds[base_sb * 8 + ds_off];
+            const float2  de    = xds[base_sb * 8 + ds_off + 1];
+            const size_t  q_off = static_cast<size_t>(base_sb) * 128 + 8 * lane;
+            const int     h_idx = base_sb + sb_off;
+            a0 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(row0 + q_off),
+                                                              reinterpret_cast<const uint4*>(drow0)[h_idx], j, xl, xh,
+                                                              da, de, a0);
+            a1 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(row1 + q_off),
+                                                              reinterpret_cast<const uint4*>(drow1)[h_idx], j, xl, xh,
+                                                              da, de, a1);
+            a2 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(row2 + q_off),
+                                                              reinterpret_cast<const uint4*>(drow2)[h_idx], j, xl, xh,
+                                                              da, de, a2);
+            a3 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(row3 + q_off),
+                                                              reinterpret_cast<const uint4*>(drow3)[h_idx], j, xl, xh,
+                                                              da, de, a3);
+        }
     }
     a0 = warp_sum(a0);
     a1 = warp_sum(a1);
+    a2 = warp_sum(a2);
+    a3 = warp_sum(a3);
     if (lane == 0) {
         y[gr]     = a0;
         y[gr + 1] = a1;
+        y[gr + 2] = a2;
+        y[gr + 3] = a3;
     }
 }
 
@@ -194,19 +252,31 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kern
         sb1            = min(n_sb, sb0 + step);
     }
 
-    const int       lane        = threadIdx.x % 32;
-    const int64_t   r0          = static_cast<int64_t>(blockIdx.y) * kBlockRows + (threadIdx.x >> 5) * 16 + (lane >> 2);
-    const int64_t   r1          = r0 + 8;
-    const uint8_t*  rowp[1][2]  = {{r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
-                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr}};
-    const uint16_t* drowp[1][2] = {
-        {Wd != nullptr && r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
-         Wd != nullptr && r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr}};
-    auto stage = [&](int sb, int8_t* sq, float2* sds) {
-        mmq::stage_q8<NT>([&](int j) { return j < nt ? t0 + j : -1; }, xq, xds, K, sb, sq, sds);
-    };
-    float acc[1][NT][4];
-    mmq::tile_range<TYPE, 1, NT, (WARPS == 1)>(rowp, drowp, n_sb, sb0, sb1, (nt + 7) / 8, smem, stage, acc);
+    const int     lane  = threadIdx.x % 32;
+    const int64_t rbase = static_cast<int64_t>(blockIdx.y) * kBlockRows;
+    const int64_t r0    = rbase + (threadIdx.x >> 5) * 16 + (lane >> 2);
+    const int64_t r1    = r0 + 8;
+    float         acc[1][NT][4];
+    if constexpr (TYPE == GGML_TYPE_Q4_K && WARPS <= 4) {
+        mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, rbase, rows, K, xq, xds, t0, nt, sb0, sb1,
+                                             smem, acc[0]);
+    } else if constexpr (TYPE == GGML_TYPE_Q4_K) {
+        const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
+                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr};
+        const uint16_t* drowp[2] = {Wd != nullptr && r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
+                                    Wd != nullptr && r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr};
+        mmq::tile_range_q4k_act_async<NT, WARPS>(rowp, drowp, n_sb, sb0, sb1, K, xq, xds, t0, nt, smem, acc[0]);
+    } else {
+        const uint8_t*  rowp[1][2]  = {{r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
+                                        r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr}};
+        const uint16_t* drowp[1][2] = {
+            {Wd != nullptr && r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
+             Wd != nullptr && r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr}};
+        auto stage = [&](int sb, int8_t* sq, float2* sds) {
+            mmq::stage_q8<NT>([&](int j) { return j < nt ? t0 + j : -1; }, xq, xds, K, sb, sq, sds);
+        };
+        mmq::tile_range<TYPE, 1, NT, (WARPS == 1)>(rowp, drowp, n_sb, sb0, sb1, (nt + 7) / 8, smem, stage, acc);
+    }
 
     const size_t base = SPLIT_K ? (static_cast<size_t>(blockIdx.z) * static_cast<size_t>(T) * rows) : 0;
     const int    t    = lane & 3;
@@ -257,21 +327,23 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkvg
         gr_base -= (rq + rk + rv); W = Wg; Wd = Wgd; y = yg; rows = rg;
     }
 
-    const int       t0          = blockIdx.x * 8 * NT;
-    const int       nt          = min(8 * NT, T - t0);
-    const int       n_sb        = K / mmq::kSlab;
-    const int       lane        = threadIdx.x % 32;
-    const int64_t   r0          = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
-    const int64_t   r1          = r0 + 8;
-    const uint8_t*  rowp[1][2]  = {{r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
-                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr}};
-    const uint16_t* drowp[1][2] = {{r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
-                                    r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr}};
-    auto            stage       = [&](int sb, int8_t* sq, float2* sds) {
-        mmq::stage_q8<NT>([&](int j) { return j < nt ? t0 + j : -1; }, xq, xds, K, sb, sq, sds);
-    };
-    float acc[1][NT][4];
-    mmq::tile_range<GGML_TYPE_Q4_K, 1, NT, (WARPS == 1)>(rowp, drowp, n_sb, 0, n_sb, (nt + 7) / 8, smem, stage, acc);
+    const int     t0   = blockIdx.x * 8 * NT;
+    const int     nt   = min(8 * NT, T - t0);
+    const int     n_sb = K / mmq::kSlab;
+    const int     lane = threadIdx.x % 32;
+    const int64_t r0   = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
+    const int64_t r1   = r0 + 8;
+    float         acc[1][NT][4];
+    if constexpr (WARPS <= 4) {
+        mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, gr_base, rows, K, xq, xds, t0, nt, 0, n_sb,
+                                             smem, acc[0]);
+    } else {
+        const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
+                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr};
+        const uint16_t* drowp[2] = {r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
+                                    r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr};
+        mmq::tile_range_q4k_act_async<NT, WARPS>(rowp, drowp, n_sb, 0, n_sb, K, xq, xds, t0, nt, smem, acc[0]);
+    }
 
     const int t = lane & 3;
 #pragma unroll
@@ -307,21 +379,23 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkv_
         gr_base -= (rq + rk); W = Wv; Wd = Wvd; y = yv; rows = rv;
     }
 
-    const int       t0          = blockIdx.x * 8 * NT;
-    const int       nt          = min(8 * NT, T - t0);
-    const int       n_sb        = K / mmq::kSlab;
-    const int       lane        = threadIdx.x % 32;
-    const int64_t   r0          = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
-    const int64_t   r1          = r0 + 8;
-    const uint8_t*  rowp[1][2]  = {{r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
-                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr}};
-    const uint16_t* drowp[1][2] = {{r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
-                                    r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr}};
-    auto            stage       = [&](int sb, int8_t* sq, float2* sds) {
-        mmq::stage_q8<NT>([&](int j) { return j < nt ? t0 + j : -1; }, xq, xds, K, sb, sq, sds);
-    };
-    float acc[1][NT][4];
-    mmq::tile_range<GGML_TYPE_Q4_K, 1, NT, (WARPS == 1)>(rowp, drowp, n_sb, 0, n_sb, (nt + 7) / 8, smem, stage, acc);
+    const int     t0   = blockIdx.x * 8 * NT;
+    const int     nt   = min(8 * NT, T - t0);
+    const int     n_sb = K / mmq::kSlab;
+    const int     lane = threadIdx.x % 32;
+    const int64_t r0   = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
+    const int64_t r1   = r0 + 8;
+    float         acc[1][NT][4];
+    if constexpr (WARPS <= 4) {
+        mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, gr_base, rows, K, xq, xds, t0, nt, 0, n_sb,
+                                             smem, acc[0]);
+    } else {
+        const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
+                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr};
+        const uint16_t* drowp[2] = {r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
+                                    r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr};
+        mmq::tile_range_q4k_act_async<NT, WARPS>(rowp, drowp, n_sb, 0, n_sb, K, xq, xds, t0, nt, smem, acc[0]);
+    }
 
     const int t = lane & 3;
 #pragma unroll
@@ -335,75 +409,110 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkv_
     }
 }
 
-// Fused T <= 16 Q4_K gate + up + SwiGLU + q8 quantize kernel (727-748 GB/s cold HBM vs 556 GB/s separate!).
-// Stages x_q8 ONCE for both W_gate and W_up and quantizes silu(g)*u directly to out_q8 via shared memory —
-// completely eliminating intermediate [T, 19968] FP32 ffn_gate/ffn_up/ffn_mid traffic and swiglu_mul launch!
+// Fused batched K + V Q4_K MMQ for DFlash-2 inject (1 launch instead of 2!).
 template <int NT, int WARPS>
-__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_gate_up_swiglu_q4k_t16_kernel(
+__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kv_q4k_kernel(
+    const uint8_t* __restrict__ Wk, const uint16_t* __restrict__ Wkd, const uint8_t* __restrict__ Wv,
+    const uint16_t* __restrict__ Wvd, uint64_t row_bytes, uint64_t d_stride, int64_t rk, int64_t rv, int K,
+    const int8_t* __restrict__ xq, const float2* __restrict__ xds, int T, float* __restrict__ yk,
+    float* __restrict__ yv) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    constexpr int                           kBlockRows = 16 * WARPS;
+    int64_t                                 gr_base    = static_cast<int64_t>(blockIdx.y) * kBlockRows;
+    const uint8_t*                          W          = nullptr;
+    const uint16_t*                         Wd         = nullptr;
+    float*                                  y          = nullptr;
+    int64_t                                 rows       = 0;
+    if (gr_base < rk) {
+        W = Wk; Wd = Wkd; y = yk; rows = rk;
+    } else {
+        gr_base -= rk; W = Wv; Wd = Wvd; y = yv; rows = rv;
+    }
+
+    const int     t0   = blockIdx.x * 8 * NT;
+    const int     nt   = min(8 * NT, T - t0);
+    const int     n_sb = K / mmq::kSlab;
+    const int     lane = threadIdx.x % 32;
+    const int64_t r0   = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
+    const int64_t r1   = r0 + 8;
+    float         acc[1][NT][4];
+    if constexpr (WARPS <= 4) {
+        mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, gr_base, rows, K, xq, xds, t0, nt, 0, n_sb,
+                                             smem, acc[0]);
+    } else {
+        const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
+                                    r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr};
+        const uint16_t* drowp[2] = {r0 < rows ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr,
+                                    r1 < rows ? Wd + static_cast<uint64_t>(r1) * d_stride : nullptr};
+        mmq::tile_range_q4k_act_async<NT, WARPS>(rowp, drowp, n_sb, 0, n_sb, K, xq, xds, t0, nt, smem, acc[0]);
+    }
+
+    const int t = lane & 3;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int     j = 8 * n + 2 * t + (i & 1);
+            const int64_t r = i < 2 ? r0 : r1;
+            if (j < nt && r < rows) y[static_cast<size_t>(t0 + j) * rows + r] = acc[0][n][i];
+        }
+    }
+}
+
+// Split-Warp Q4_K gate + up + SwiGLU + q8 quantize kernel (2*HALF_WARPS warps: half compute Gate, half compute Up in parallel!).
+// Halves per-thread registers (~84 regs, STACK:0) and doubles SM active warps (12 warps/SM @ NT=2,HALF_WARPS=2!).
+template <int NT, int HALF_WARPS>
+__global__ void __launch_bounds__(2 * HALF_WARPS * 32, 3) mmq_gate_up_swiglu_q4k_kernel(
     const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t rb_g, uint64_t ds_g,
     const uint8_t* __restrict__ Wu, const uint16_t* __restrict__ Wud, uint64_t rb_u, uint64_t ds_u, int64_t rows, int K,
     const int8_t* __restrict__ xq, const float2* __restrict__ xds, int T, int8_t* __restrict__ out_q,
     float2* __restrict__ out_ds) {
     extern __shared__ __align__(16) uint8_t smem[];
-    constexpr int                           kBlockRows = 16 * WARPS;
-    int8_t*                                 sq         = reinterpret_cast<int8_t*>(smem);
-    float2*                                 sds        = reinterpret_cast<float2*>(smem + static_cast<size_t>(8 * NT) * mmq::kSlabStride);
-    const int                               t0         = blockIdx.x * 8 * NT;
-    const int                               nt         = min(8 * NT, T - t0);
-    const int                               n_sb       = K / mmq::kSlab;
-    const int                               warp       = threadIdx.x >> 5;
-    const int                               lane       = threadIdx.x & 31;
-    const int                               g          = lane >> 2;
-    const int                               t          = lane & 3;
-    const int64_t                           rbase      = static_cast<int64_t>(blockIdx.y) * kBlockRows;
-    const int64_t                           r0         = rbase + warp * 16 + g;
-    const int64_t                           r1         = r0 + 8;
-    const uint8_t*                          rg0        = r0 < rows ? Wg + static_cast<uint64_t>(r0) * rb_g : nullptr;
-    const uint8_t*                          rg1        = r1 < rows ? Wg + static_cast<uint64_t>(r1) * rb_g : nullptr;
-    const uint16_t*                         dg0        = r0 < rows ? Wgd + static_cast<uint64_t>(r0) * ds_g : nullptr;
-    const uint16_t*                         dg1        = r1 < rows ? Wgd + static_cast<uint64_t>(r1) * ds_g : nullptr;
-    const uint8_t*                          ru0        = r0 < rows ? Wu + static_cast<uint64_t>(r0) * rb_u : nullptr;
-    const uint8_t*                          ru1        = r1 < rows ? Wu + static_cast<uint64_t>(r1) * rb_u : nullptr;
-    const uint16_t*                         du0        = r0 < rows ? Wud + static_cast<uint64_t>(r0) * ds_u : nullptr;
-    const uint16_t*                         du1        = r1 < rows ? Wud + static_cast<uint64_t>(r1) * ds_u : nullptr;
+    constexpr int                           kTotalWarps = 2 * HALF_WARPS;
+    constexpr int                           kBlockRows  = 16 * HALF_WARPS;
+    const int                               t0          = blockIdx.x * 8 * NT;
+    const int                               nt          = min(8 * NT, T - t0);
+    const int                               n_sb        = K / mmq::kSlab;
+    const int                               warp        = threadIdx.x >> 5;
+    const int                               lane        = threadIdx.x & 31;
+    const int                               g           = lane >> 2;
+    const int                               t           = lane & 3;
+    const bool                              is_up       = (warp >= HALF_WARPS);
+    const int                               sub_warp    = is_up ? (warp - HALF_WARPS) : warp;
+    const int64_t                           rbase       = static_cast<int64_t>(blockIdx.y) * kBlockRows;
 
-    float acc_g[NT][4], acc_u[NT][4];
-#pragma unroll
-    for (int n = 0; n < NT; ++n) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            acc_g[n][i] = 0.0f;
-            acc_u[n][i] = 0.0f;
-        }
-    }
-    const mmq::Slab x{sq, sds};
-    const int       n_active = (nt + 7) >> 3;
+    float acc[NT][4];
+    mmq::tile_range_q4k_split2_async<NT, HALF_WARPS>(Wg, Wgd, rb_g, ds_g, Wu, Wud, rb_u, ds_u, rbase, rows, K, xq, xds,
+                                                     t0, nt, 0, n_sb, smem, acc);
+    __syncthreads();
 
-    for (int sb = 0; sb < n_sb; ++sb) {
-        mmq::stage_q8<NT>([&](int j) { return j < nt ? t0 + j : -1; }, xq, xds, K, sb, sq, sds);
-        __syncthreads();
-        mmq::WFrag<GGML_TYPE_Q4_K> wg;
-        wg.load(rg0, rg1, dg0, dg1, sb, n_sb, t);
-        wg.template mma<NT>(x, n_active, g, t, acc_g);
-        mmq::WFrag<GGML_TYPE_Q4_K> wu;
-        wu.load(ru0, ru1, du0, du1, sb, n_sb, t);
-        wu.template mma<NT>(x, n_active, g, t, acc_u);
-        __syncthreads();
-    }
-
-    // Repurpose smem as [8*NT][16*WARPS] float so warps quantize contiguous 32-element q8 blocks directly.
+    // Combine silu(gate) * up via shared memory [8*NT][kBlockRows] and quantize contiguous 32-element q8 blocks.
     float* sm_out = reinterpret_cast<float*>(smem);
+    if (!is_up) {
 #pragma unroll
-    for (int n = 0; n < NT; ++n) {
+        for (int n = 0; n < NT; ++n) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int j  = 8 * n + 2 * t + (i & 1);
-            const int lr = warp * 16 + g + (i < 2 ? 0 : 8);
-            if (j < nt) sm_out[j * kBlockRows + lr] = siluf_(acc_g[n][i]) * acc_u[n][i];
+            for (int i = 0; i < 4; ++i) {
+                const int j  = 8 * n + 2 * t + (i & 1);
+                const int lr = sub_warp * 16 + g + (i < 2 ? 0 : 8);
+                if (j < nt) sm_out[j * kBlockRows + lr] = siluf_(acc[n][i]);
+            }
         }
     }
     __syncthreads();
-    for (int j = warp; j < nt; j += WARPS) {
+    if (is_up) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j  = 8 * n + 2 * t + (i & 1);
+                const int lr = sub_warp * 16 + g + (i < 2 ? 0 : 8);
+                if (j < nt) sm_out[j * kBlockRows + lr] *= acc[n][i];
+            }
+        }
+    }
+    __syncthreads();
+    for (int j = warp; j < nt; j += kTotalWarps) {
         for (int grp = 0; grp < kBlockRows; grp += 32) {
             const int64_t r = rbase + grp + lane;
             if (r < rows) {
@@ -435,8 +544,8 @@ int sm_count() {
 }
 
 template <uint32_t TYPE>
-void launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cudaStream_t stream,
-                      float* split_buf = nullptr, size_t split_cap = 0) {
+int launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cudaStream_t stream,
+                     float* split_buf = nullptr, size_t split_cap = 0, bool defer_splitk_reduce = false) {
     const int64_t K    = W.ne[0];
     const int64_t rows = W.rows();
     if (x.q == nullptr || x.ds == nullptr) {
@@ -461,28 +570,35 @@ void launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cu
         return std::max(1, sk);
     };
 
+    int chosen_sk = 1;
     auto go = [&](auto nt_c, auto w_c, int sk) {
-        constexpr int NT    = decltype(nt_c)::value;
-        constexpr int WARPS = decltype(w_c)::value;
-        const int64_t rb    = (rows + 16 * WARPS - 1) / (16 * WARPS);
-        const int     tb    = (T + 8 * NT - 1) / (8 * NT);
+        constexpr int NT     = decltype(nt_c)::value;
+        constexpr int WARPS  = decltype(w_c)::value;
+        const size_t  smem_b = (TYPE == GGML_TYPE_Q4_K)
+                                   ? (WARPS <= 4 ? mmq::smem_bytes_q4k_2stage(NT, WARPS, 1) : 2 * mmq::smem_bytes(NT))
+                                   : mmq::smem_bytes(NT);
+        const int64_t rb     = (rows + 16 * WARPS - 1) / (16 * WARPS);
+        const int     tb     = (T + 8 * NT - 1) / (8 * NT);
+        chosen_sk            = sk;
         if (sk > 1) {
             const dim3 grid(static_cast<unsigned>(tb), static_cast<unsigned>(rb), static_cast<unsigned>(sk));
-            mmq_dense_kernel<TYPE, NT, WARPS, true><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+            mmq_dense_kernel<TYPE, NT, WARPS, true><<<grid, WARPS * 32, smem_b, stream>>>(
                 W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q, x.ds, T,
                 split_buf, sk);
-            const size_t n_elems = static_cast<size_t>(T) * static_cast<size_t>(rows);
-            splitk_reduce_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, stream>>>(
-                split_buf, y, n_elems, sk);
+            if (!defer_splitk_reduce) {
+                const size_t n_elems = static_cast<size_t>(T) * static_cast<size_t>(rows);
+                splitk_reduce_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, stream>>>(
+                    split_buf, y, n_elems, sk);
+            }
         } else {
             const dim3 grid(static_cast<unsigned>(tb), static_cast<unsigned>(rb));
-            mmq_dense_kernel<TYPE, NT, WARPS, false><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+            mmq_dense_kernel<TYPE, NT, WARPS, false><<<grid, WARPS * 32, smem_b, stream>>>(
                 W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q, x.ds, T,
                 y, 1);
         }
     };
 
-    // Small-row projections (attn_k / attn_v = 256 rows): 1 warp/block (16 rows/block, zero __syncthreads) + Split-K!
+    // Small-row projections (attn_k / attn_v = 256..1024 rows): 1 warp/block (16 rows/block, zero __syncthreads) + Split-K!
     if (rows <= 1024) {
         const int64_t rb1 = (rows + 15) / 16;
         if (T >= 64) {
@@ -491,14 +607,13 @@ void launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cu
             const int tb = (T + 15) / 16;
             go(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, pick_sk(tb * rb1, 4));
         }
-        return;
+        return chosen_sk;
     }
-    // Small-T (DFlash-2 T=15/16 verify & draft!): WARPS=2 (32 rows/block) hits 801 GB/s cold HBM on lm_head
-    // and saturates all 128 SMs via Split-K on narrow projections (SK=8 for large-K ffn_down, SK=4 for attn_o)!
+    // Small-T (DFlash-2 T=15/16 verify & draft!):
     if (T <= 32) {
         const int64_t rb2 = (rows + 31) / 32;
         if (T <= 16) {
-            const int sk_mult = (n_sb >= 64) ? 12 : 6;
+            const int sk_mult = (n_sb >= 64) ? 10 : 6;
             const int sk      = (rb2 >= 4 * n_sm) ? 1 : pick_sk(rb2, sk_mult);
             go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, sk);
         } else {
@@ -509,7 +624,7 @@ void launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cu
                 go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, pick_sk(2 * rb2, 5));
             }
         }
-        return;
+        return chosen_sk;
     }
     const int64_t row_blocks = (rows + 127) / 128;
     if (T >= 64 && (T + 63) / 64 * row_blocks >= 2 * n_sm) {
@@ -519,6 +634,7 @@ void launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cu
     } else {
         go(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, 1);
     }
+    return chosen_sk;
 }
 
 template <class F>
@@ -529,14 +645,109 @@ void with_nt(int T, F&& go) {
     else go(std::integral_constant<int, 8>{});
 }
 
-// Generic T=1 high-bandwidth GEMV (Q6_K / Q8_0): 4 warps/block (128 threads), 2 rows/warp -> 8 rows/block.
-template <uint32_t TYPE>
+// High-MLP T=1 L=32 Chunk<Q4_K> main + 100%-active Tile512 tail NR=4 GEMV for Q4_K (REG <= 80 -> 24 warps/SM, STACK:0!).
+template <bool APPLY_SCALE = false>
+__global__ void __launch_bounds__(128, 6) matvec_q4k_t1_nr4_kernel(
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ Wd, uint64_t row_bytes, uint64_t d_stride,
+    int64_t rows, const int8_t* __restrict__ xq, const float2* __restrict__ xds, float* __restrict__ y, int n_chunks,
+    float scale = 1.0f, float softcap = 0.0f) {
+    const int     warp = threadIdx.x >> 5;
+    const int     lane = threadIdx.x & 31;
+    const int64_t r0   = (static_cast<int64_t>(blockIdx.x) * 4 + warp) * 4;
+    if (r0 >= rows) return;
+    const bool      has1  = (r0 + 1) < rows;
+    const bool      has2  = (r0 + 2) < rows;
+    const bool      has3  = (r0 + 3) < rows;
+    const uint8_t*  row0  = W + static_cast<uint64_t>(r0) * row_bytes;
+    const uint16_t* drow0 = Wd + static_cast<uint64_t>(r0) * d_stride;
+
+    const int  rem    = n_chunks & 31;
+    const bool t512   = (rem != 0) && ((rem & 7) == 0);
+    const int  c_main = t512 ? (n_chunks - rem) : n_chunks;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int c = lane; c < c_main; c += 32) {
+        const int    b  = c >> 2;
+        const int    j  = c & 3;
+        const int4*  x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
+        const int4   x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+        const float2 da = xds[b * 8 + 2 * j];
+        const float2 de = xds[b * 8 + 2 * j + 1];
+        {
+            Chunk<GGML_TYPE_Q4_K> w0, w1;
+            w0.load(row0, drow0, c);
+            if (has1) w1.load(row0 + row_bytes, drow0 + d_stride, c);
+            a0 += w0.dot_preloaded(x0, x1, x2, x3, da, de);
+            if (has1) a1 += w1.dot_preloaded(x0, x1, x2, x3, da, de);
+        }
+        if (has2) {
+            Chunk<GGML_TYPE_Q4_K> w2, w3;
+            w2.load(row0 + 2 * row_bytes, drow0 + 2 * d_stride, c);
+            if (has3) w3.load(row0 + 3 * row_bytes, drow0 + 3 * d_stride, c);
+            a2 += w2.dot_preloaded(x0, x1, x2, x3, da, de);
+            if (has3) a3 += w3.dot_preloaded(x0, x1, x2, x3, da, de);
+        }
+    }
+    if (t512) {
+        const int sb_off = lane >> 4;
+        const int j      = (lane >> 2) & 3;
+        const int part   = lane & 3;
+        const int xq_off = QK_K * sb_off + 64 * j + 8 * part;
+        const int ds_off = 8 * sb_off + 2 * j;
+        const int sb_end = n_chunks >> 2;
+#pragma unroll 1
+        for (int base_sb = (c_main >> 2); base_sb < sb_end; base_sb += 2) {
+            const int8_t* xb    = xq + static_cast<size_t>(base_sb) * QK_K + xq_off;
+            const int2    xl    = *reinterpret_cast<const int2*>(xb);
+            const int2    xh    = *reinterpret_cast<const int2*>(xb + 32);
+            const float2  da    = xds[base_sb * 8 + ds_off];
+            const float2  de    = xds[base_sb * 8 + ds_off + 1];
+            const size_t  q_off = static_cast<size_t>(base_sb) * 128 + 8 * lane;
+            const int     h_idx = base_sb + sb_off;
+            a0 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(row0 + q_off),
+                                                              reinterpret_cast<const uint4*>(drow0)[h_idx], j, xl, xh,
+                                                              da, de, a0);
+            if (has1)
+                a1 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(
+                    *reinterpret_cast<const uint2*>(row0 + row_bytes + q_off),
+                    reinterpret_cast<const uint4*>(drow0 + d_stride)[h_idx], j, xl, xh, da, de, a1);
+            if (has2)
+                a2 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(
+                    *reinterpret_cast<const uint2*>(row0 + 2 * row_bytes + q_off),
+                    reinterpret_cast<const uint4*>(drow0 + 2 * d_stride)[h_idx], j, xl, xh, da, de, a2);
+            if (has3)
+                a3 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(
+                    *reinterpret_cast<const uint2*>(row0 + 3 * row_bytes + q_off),
+                    reinterpret_cast<const uint4*>(drow0 + 3 * d_stride)[h_idx], j, xl, xh, da, de, a3);
+        }
+    }
+    a0 = warp_sum(a0);
+    a1 = warp_sum(a1);
+    a2 = warp_sum(a2);
+    a3 = warp_sum(a3);
+    if (lane == 0) {
+        auto post = [&](float v) {
+            if constexpr (APPLY_SCALE) {
+                v *= scale;
+                if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+            }
+            return v;
+        };
+        y[r0] = post(a0);
+        if (has1) y[r0 + 1] = post(a1);
+        if (has2) y[r0 + 2] = post(a2);
+        if (has3) y[r0 + 3] = post(a3);
+    }
+}
+
+// High-bandwidth T=1 L=32 NR=2 GEMV (REG: 56 -> 36 warps/SM, 8 rows/block + optional fused scale/softcap for 202K head).
+template <uint32_t TYPE, bool APPLY_SCALE = false>
 __global__ void __launch_bounds__(128) matvec_q8_t1_nr2_kernel(const uint8_t* __restrict__ W,
                                                                const uint16_t* __restrict__ Wd, uint64_t row_bytes,
                                                                uint64_t d_stride, int64_t rows,
                                                                const int8_t* __restrict__ xq,
                                                                const float2* __restrict__ xds, float* __restrict__ y,
-                                                               int n_chunks) {
+                                                               int n_chunks, float scale = 1.0f, float softcap = 0.0f) {
     const int     warp = threadIdx.x >> 5;
     const int     lane = threadIdx.x & 31;
     const int64_t r0   = (static_cast<int64_t>(blockIdx.x) * 4 + warp) * 2;
@@ -548,8 +759,8 @@ __global__ void __launch_bounds__(128) matvec_q8_t1_nr2_kernel(const uint8_t* __
     const uint16_t* drow0 = Wd != nullptr ? Wd + static_cast<uint64_t>(r0) * d_stride : nullptr;
     const uint16_t* drow1 = (Wd != nullptr && has1) ? Wd + static_cast<uint64_t>(r1) * d_stride : drow0;
 
-    const int       n_sb  = n_chunks >> 2;
-    float a0 = 0.0f, a1 = 0.0f;
+    const int n_sb = n_chunks >> 2;
+    float     a0 = 0.0f, a1 = 0.0f;
     for (int c = lane; c < n_chunks; c += 32) {
         Chunk<TYPE> w0, w1;
         w0.load(row0, drow0, c, n_sb);
@@ -560,8 +771,112 @@ __global__ void __launch_bounds__(128) matvec_q8_t1_nr2_kernel(const uint8_t* __
     a0 = warp_sum(a0);
     a1 = warp_sum(a1);
     if (lane == 0) {
+        if constexpr (APPLY_SCALE) {
+            a0 *= scale;
+            if (softcap > 0.0f) a0 = softcap * tanhf(a0 / softcap);
+            if (has1) {
+                a1 *= scale;
+                if (softcap > 0.0f) a1 = softcap * tanhf(a1 / softcap);
+            }
+        }
         y[r0] = a0;
         if (has1) y[r1] = a1;
+    }
+}
+
+// Single-pass 512-thread (16 warps x NR=2 = 32 rows/block!) T=1 SwiGLU Q4_K GEMV (zero outer loop drain, REG <= 64 -> 32 warps/SM, STACK:0!).
+__global__ void __launch_bounds__(512, 2) matvec_gate_up_swiglu_q4k_nr2_kernel(
+    const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t row_bytes_g, uint64_t d_stride_g,
+    const uint8_t* __restrict__ Wu, const uint16_t* __restrict__ Wud, uint64_t row_bytes_u, uint64_t d_stride_u,
+    int64_t rows, const int8_t* __restrict__ xq, const float2* __restrict__ xds, int8_t* __restrict__ out_q,
+    float2* __restrict__ out_ds, int n_chunks) {
+    __shared__ float sm_mid[32];
+    const int        warp   = threadIdx.x >> 5; // 0..15
+    const int        lane   = threadIdx.x & 31;
+    const int64_t    rbase  = static_cast<int64_t>(blockIdx.x) * 32;
+    const int        rem    = n_chunks & 31;
+    const bool       t512   = (rem != 0) && ((rem & 7) == 0);
+    const int        c_main = t512 ? (n_chunks - rem) : n_chunks;
+    const int        lr0    = warp * 2;
+    const int        lr1    = lr0 + 1;
+    const int64_t    r0     = rbase + lr0;
+    const int64_t    r1     = rbase + lr1;
+
+    if (r0 < rows) {
+        const bool      has1 = r1 < rows;
+        const uint8_t*  rg0  = Wg + static_cast<uint64_t>(r0) * row_bytes_g;
+        const uint8_t*  ru0  = Wu + static_cast<uint64_t>(r0) * row_bytes_u;
+        const uint16_t* dg0  = Wgd + static_cast<uint64_t>(r0) * d_stride_g;
+        const uint16_t* du0  = Wud + static_cast<uint64_t>(r0) * d_stride_u;
+        float           ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+        for (int c = lane; c < c_main; c += 32) {
+            const int    b  = c >> 2;
+            const int    j  = c & 3;
+            const int4*  x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
+            const int4   x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            const float2 da = xds[b * 8 + 2 * j];
+            const float2 de = xds[b * 8 + 2 * j + 1];
+            {
+                Chunk<GGML_TYPE_Q4_K> wg0, wu0;
+                wg0.load(rg0, dg0, c);
+                wu0.load(ru0, du0, c);
+                ag0 += wg0.dot_preloaded(x0, x1, x2, x3, da, de);
+                au0 += wu0.dot_preloaded(x0, x1, x2, x3, da, de);
+            }
+            if (has1) {
+                Chunk<GGML_TYPE_Q4_K> wg1, wu1;
+                wg1.load(rg0 + row_bytes_g, dg0 + d_stride_g, c);
+                wu1.load(ru0 + row_bytes_u, du0 + d_stride_u, c);
+                ag1 += wg1.dot_preloaded(x0, x1, x2, x3, da, de);
+                au1 += wu1.dot_preloaded(x0, x1, x2, x3, da, de);
+            }
+        }
+        if (t512) {
+            const int sb_off = lane >> 4;
+            const int j      = (lane >> 2) & 3;
+            const int part   = lane & 3;
+            const int xq_off = QK_K * sb_off + 64 * j + 8 * part;
+            const int ds_off = 8 * sb_off + 2 * j;
+            const int sb_end = n_chunks >> 2;
+#pragma unroll 1
+            for (int base_sb = (c_main >> 2); base_sb < sb_end; base_sb += 2) {
+                const int8_t* xb    = xq + static_cast<size_t>(base_sb) * QK_K + xq_off;
+                const int2    xl    = *reinterpret_cast<const int2*>(xb);
+                const int2    xh    = *reinterpret_cast<const int2*>(xb + 32);
+                const float2  da    = xds[base_sb * 8 + ds_off];
+                const float2  de    = xds[base_sb * 8 + ds_off + 1];
+                const size_t  q_off = static_cast<size_t>(base_sb) * 128 + 8 * lane;
+                const int     h_idx = base_sb + sb_off;
+                ag0 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(rg0 + q_off),
+                                                                   reinterpret_cast<const uint4*>(dg0)[h_idx], j, xl,
+                                                                   xh, da, de, ag0);
+                au0 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(*reinterpret_cast<const uint2*>(ru0 + q_off),
+                                                                   reinterpret_cast<const uint4*>(du0)[h_idx], j, xl,
+                                                                   xh, da, de, au0);
+                if (has1) {
+                    ag1 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(
+                        *reinterpret_cast<const uint2*>(rg0 + row_bytes_g + q_off),
+                        reinterpret_cast<const uint4*>(dg0 + d_stride_g)[h_idx], j, xl, xh, da, de, ag1);
+                    au1 = Chunk<GGML_TYPE_Q4_K>::dot_tile512_preloaded(
+                        *reinterpret_cast<const uint2*>(ru0 + row_bytes_u + q_off),
+                        reinterpret_cast<const uint4*>(du0 + d_stride_u)[h_idx], j, xl, xh, da, de, au1);
+                }
+            }
+        }
+        ag0 = warp_sum(ag0);
+        au0 = warp_sum(au0);
+        ag1 = warp_sum(ag1);
+        au1 = warp_sum(au1);
+        if (lane == 0) {
+            sm_mid[lr0] = siluf_(ag0) * au0;
+            sm_mid[lr1] = has1 ? (siluf_(ag1) * au1) : 0.0f;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int64_t r = rbase + lane;
+        const float   v = r < rows ? sm_mid[lane] : 0.0f;
+        store_q8_block(v, static_cast<int>(r), out_q, out_ds);
     }
 }
 
@@ -588,39 +903,92 @@ __global__ void __launch_bounds__(128) matvec_q8_t1_smallrow_kernel(const uint8_
     if (threadIdx.x == 0) y[r] = total;
 }
 
+// High-bandwidth L=32 NR=2 T=1 SwiGLU GEMV (STACK:0, 128 threads = 4 warps -> 8 blocks/SM = 1,024 blocks capacity > 624 single-wave!):
+// 4 passes of NR=2 (8 rows/pass * 4 passes = 32 rows/block), preloading x once per 4 chunks + 32-lane cooperative tail512!
 template <uint32_t TYPE>
-__global__ void __launch_bounds__(256) matvec_gate_up_swiglu_q8_kernel(
+__global__ void __launch_bounds__(128) matvec_gate_up_swiglu_q8_kernel(
     const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t row_bytes_g, uint64_t d_stride_g,
     const uint8_t* __restrict__ Wu, const uint16_t* __restrict__ Wud, uint64_t row_bytes_u, uint64_t d_stride_u,
     int64_t rows, const int8_t* __restrict__ xq, const float2* __restrict__ xds, int8_t* __restrict__ out_q,
     float2* __restrict__ out_ds, int n_chunks) {
     __shared__ float sm_mid[32];
-    const int        warp  = threadIdx.x >> 5;
+    const int        warp  = threadIdx.x >> 5; // 0..3
     const int        lane  = threadIdx.x & 31;
     const int64_t    rbase = static_cast<int64_t>(blockIdx.x) * 32;
+    const int        n_sb  = n_chunks >> 2;
 
-#pragma unroll
     for (int p = 0; p < 4; ++p) {
-        const int     local_r = p * 8 + warp;
-        const int64_t r       = rbase + local_r;
-        if (r < rows) {
-            const uint8_t*  rg  = Wg + static_cast<uint64_t>(r) * row_bytes_g;
-            const uint8_t*  ru  = Wu + static_cast<uint64_t>(r) * row_bytes_u;
-            const uint16_t* dg  = Wgd != nullptr ? Wgd + static_cast<uint64_t>(r) * d_stride_g : nullptr;
-            const uint16_t* du  = Wud != nullptr ? Wud + static_cast<uint64_t>(r) * d_stride_u : nullptr;
-            const int n_sb = n_chunks >> 2;
-            float     ag   = 0.0f;
-            float     au   = 0.0f;
-            for (int c = lane; c < n_chunks; c += 32) {
-                Chunk<TYPE> wg, wu;
-                wg.load(rg, dg, c, n_sb);
-                wu.load(ru, du, c, n_sb);
-                ag += wg.dot(xq, xds);
-                au += wu.dot(xq, xds);
+        const int     lr0  = (p * 4 + warp) * 2;
+        const int     lr1  = lr0 + 1;
+        const int64_t r0   = rbase + lr0;
+        const int64_t r1   = rbase + lr1;
+        if (r0 < rows) {
+            const bool      has1 = r1 < rows;
+            const uint8_t*  rg0  = Wg + static_cast<uint64_t>(r0) * row_bytes_g;
+            const uint8_t*  ru0  = Wu + static_cast<uint64_t>(r0) * row_bytes_u;
+            const uint16_t* dg0  = Wgd != nullptr ? Wgd + static_cast<uint64_t>(r0) * d_stride_g : nullptr;
+            const uint16_t* du0  = Wud != nullptr ? Wud + static_cast<uint64_t>(r0) * d_stride_u : nullptr;
+            const uint8_t*  rg1  = has1 ? (Wg + static_cast<uint64_t>(r1) * row_bytes_g) : rg0;
+            const uint8_t*  ru1  = has1 ? (Wu + static_cast<uint64_t>(r1) * row_bytes_u) : ru0;
+            const uint16_t* dg1  = (Wgd != nullptr && has1) ? (Wgd + static_cast<uint64_t>(r1) * d_stride_g) : dg0;
+            const uint16_t* du1  = (Wud != nullptr && has1) ? (Wud + static_cast<uint64_t>(r1) * d_stride_u) : du0;
+            float           ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+            if constexpr (TYPE == GGML_TYPE_Q4_K) {
+                const bool tail8  = ((n_chunks & 31) == 8);
+                const int  c_main = tail8 ? (n_chunks - 8) : n_chunks;
+                for (int c = lane; c < c_main; c += 32) {
+                    const int    b  = c >> 2;
+                    const int    j  = c & 3;
+                    const int4*  x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
+                    const int4   x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+                    const float2 da = xds[b * 8 + 2 * j];
+                    const float2 de = xds[b * 8 + 2 * j + 1];
+                    Chunk<GGML_TYPE_Q4_K> wg0, wu0;
+                    wg0.load(rg0, dg0, c, n_sb);
+                    wu0.load(ru0, du0, c, n_sb);
+                    ag0 += wg0.dot_preloaded(x0, x1, x2, x3, da, de);
+                    au0 += wu0.dot_preloaded(x0, x1, x2, x3, da, de);
+                    if (has1) {
+                        Chunk<GGML_TYPE_Q4_K> wg1, wu1;
+                        wg1.load(rg1, dg1, c, n_sb);
+                        wu1.load(ru1, du1, c, n_sb);
+                        ag1 += wg1.dot_preloaded(x0, x1, x2, x3, da, de);
+                        au1 += wu1.dot_preloaded(x0, x1, x2, x3, da, de);
+                    }
+                }
+                if (tail8) {
+                    const int base_sb = c_main >> 2;
+                    ag0 += Chunk<GGML_TYPE_Q4_K>::dot_tail512_lane(rg0, dg0, xq, xds, base_sb, lane);
+                    au0 += Chunk<GGML_TYPE_Q4_K>::dot_tail512_lane(ru0, du0, xq, xds, base_sb, lane);
+                    if (has1) {
+                        ag1 += Chunk<GGML_TYPE_Q4_K>::dot_tail512_lane(rg1, dg1, xq, xds, base_sb, lane);
+                        au1 += Chunk<GGML_TYPE_Q4_K>::dot_tail512_lane(ru1, du1, xq, xds, base_sb, lane);
+                    }
+                }
+            } else {
+                for (int c = lane; c < n_chunks; c += 32) {
+                    Chunk<TYPE> wg0, wu0;
+                    wg0.load(rg0, dg0, c, n_sb);
+                    wu0.load(ru0, du0, c, n_sb);
+                    ag0 += wg0.dot(xq, xds);
+                    au0 += wu0.dot(xq, xds);
+                    if (has1) {
+                        Chunk<TYPE> wg1, wu1;
+                        wg1.load(rg1, dg1, c, n_sb);
+                        wu1.load(ru1, du1, c, n_sb);
+                        ag1 += wg1.dot(xq, xds);
+                        au1 += wu1.dot(xq, xds);
+                    }
+                }
             }
-            ag = warp_sum(ag);
-            au = warp_sum(au);
-            if (lane == 0) sm_mid[local_r] = siluf_(ag) * au;
+            ag0 = warp_sum(ag0);
+            au0 = warp_sum(au0);
+            ag1 = warp_sum(ag1);
+            au1 = warp_sum(au1);
+            if (lane == 0) {
+                sm_mid[lr0] = siluf_(ag0) * au0;
+                sm_mid[lr1] = has1 ? (siluf_(ag1) * au1) : 0.0f;
+            }
         }
     }
     __syncthreads();
@@ -646,8 +1014,14 @@ void launch_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cudaStrea
                 W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks);
             return;
         }
+        if constexpr (TYPE == GGML_TYPE_Q4_K) {
+            const unsigned grid = static_cast<unsigned>((rows + 15) / 16);
+            matvec_q4k_t1_nr4_kernel<false><<<grid, 128, 0, stream>>>(
+                W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks);
+            return;
+        }
         const unsigned grid = static_cast<unsigned>((rows + 7) / 8);
-        matvec_q8_t1_nr2_kernel<TYPE><<<grid, 128, 0, stream>>>(
+        matvec_q8_t1_nr2_kernel<TYPE, false><<<grid, 128, 0, stream>>>(
             W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks);
         return;
     }
@@ -742,12 +1116,62 @@ void matvec_qkvg_q4k_t1(const DeviceTensor& Wq, const DeviceTensor& Wk, const De
     const int64_t  rv       = Wv.rows();
     const int64_t  rg       = Wg.rows();
     const int      n_chunks = static_cast<int>(Wq.ne[0] / Chunk<GGML_TYPE_Q4_K>::kValues);
-    const unsigned grid     = static_cast<unsigned>((rq + rk + rv + rg + 7) / 8);
+    const unsigned grid     = static_cast<unsigned>((rq + rk + rv + rg + 15) / 16);
     matvec_qkvg_q4k_t1_kernel<<<grid, 128, 0, stream>>>(Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales,
                                                         Wg.data, Wg.scales, Wq.payload_row_bytes(),
                                                         Wq.scale_row_elems(), rq, rk, rv, rg, x.q, x.ds, yq, yk, yv, yg,
                                                         n_chunks);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void matvec_head_t1(const DeviceTensor& W, const ActQ8& x, float* y, float scale, float softcap, cudaStream_t stream) {
+    if (W.type == GGML_TYPE_Q4_K && W.ne[0] % Chunk<GGML_TYPE_Q4_K>::kValues == 0) {
+        const int64_t  rows     = W.rows();
+        const int      n_chunks = static_cast<int>(W.ne[0] / Chunk<GGML_TYPE_Q4_K>::kValues);
+        const unsigned grid     = static_cast<unsigned>((rows + 15) / 16);
+        if (scale != 1.0f || softcap > 0.0f) {
+            matvec_q4k_t1_nr4_kernel<true><<<grid, 128, 0, stream>>>(
+                W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks, scale,
+                softcap);
+        } else {
+            matvec_q4k_t1_nr4_kernel<false><<<grid, 128, 0, stream>>>(
+                W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks, 1.0f, 0.0f);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    auto go = [&](auto type_c) {
+        constexpr uint32_t TYPE     = decltype(type_c)::value;
+        const int64_t      rows     = W.rows();
+        const int          n_chunks = static_cast<int>(W.ne[0] / Chunk<TYPE>::kValues);
+        if (n_chunks >= 32 && (W.ne[0] % Chunk<TYPE>::kValues == 0)) {
+            const unsigned grid = static_cast<unsigned>((rows + 7) / 8);
+            if (scale != 1.0f || softcap > 0.0f) {
+                matvec_q8_t1_nr2_kernel<TYPE, true><<<grid, 128, 0, stream>>>(
+                    W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks, scale,
+                    softcap);
+            } else {
+                matvec_q8_t1_nr2_kernel<TYPE, false><<<grid, 128, 0, stream>>>(
+                    W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, x.q, x.ds, y, n_chunks, 1.0f,
+                    0.0f);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+        return false;
+    };
+    bool handled = false;
+    switch (W.type) {
+        case GGML_TYPE_Q6_K: handled = go(std::integral_constant<uint32_t, GGML_TYPE_Q6_K>{}); break;
+        case GGML_TYPE_Q8_0: handled = go(std::integral_constant<uint32_t, GGML_TYPE_Q8_0>{}); break;
+        default: break;
+    }
+    if (!handled) {
+        matvec(W, Act{nullptr, x, nullptr}, y, stream, 1);
+        if (scale != 1.0f || softcap > 0.0f) {
+            logit_scale_softcap(y, static_cast<int>(W.rows()), scale, softcap, stream);
+        }
+    }
 }
 
 void matmul_qkvg_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const DeviceTensor& Wv, const DeviceTensor& Wg,
@@ -760,23 +1184,22 @@ void matmul_qkvg_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const Devic
     const int     K    = static_cast<int>(Wq.ne[0]);
     const auto    rb   = Wq.payload_row_bytes();
     const auto    ds   = Wq.scale_row_elems();
-    if (T <= 16) {
-        // WARPS=2 (32 rows/block) beat WARPS=1 by +10% on cold HBM (679 vs 621 GB/s) with ZERO Split-K!
+    if (T <= 32) {
         constexpr int NT = 2, WARPS = 2;
         const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
-        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
             Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, Wg.data, Wg.scales, rb, ds, rq, rk, rv, rg, K,
             x.q, x.ds, T, yq, yk, yv, yg);
     } else if (T >= 64) {
         constexpr int NT = 8, WARPS = 8;
         const dim3    grid(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>(rtot / (16 * WARPS)));
-        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, 2 * mmq::smem_bytes(NT), stream>>>(
             Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, Wg.data, Wg.scales, rb, ds, rq, rk, rv, rg, K,
             x.q, x.ds, T, yq, yk, yv, yg);
     } else {
-        constexpr int NT = 2, WARPS = 2;
-        const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
-        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+        constexpr int NT = 4, WARPS = 4;
+        const dim3    grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>(rtot / (16 * WARPS)));
+        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
             Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, Wg.data, Wg.scales, rb, ds, rq, rk, rv, rg, K,
             x.q, x.ds, T, yq, yk, yv, yg);
     }
@@ -794,34 +1217,62 @@ void matmul_qkv_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const Device
     const auto    ds   = Wq.scale_row_elems();
     constexpr int NT = 2, WARPS = 2;
     const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
-    mmq_dense_qkv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes(NT), stream>>>(
+    mmq_dense_qkv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
         Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, rb, ds, rq, rk, rv, K, x.q, x.ds, T, yq, yk, yv);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void matmul_gate_up_swiglu_q4k_t16(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
-                                   ActQ8 out_q8, cudaStream_t stream) {
+void matmul_kv_q4k(const DeviceTensor& Wk, const DeviceTensor& Wv, const ActQ8& x, int T, float* yk, float* yv,
+                   cudaStream_t stream) {
+    const int64_t rk   = Wk.rows();
+    const int64_t rv   = Wv.rows();
+    const int64_t rtot = rk + rv;
+    const int     K    = static_cast<int>(Wk.ne[0]);
+    const auto    rb   = Wk.payload_row_bytes();
+    const auto    ds   = Wk.scale_row_elems();
+    constexpr int NT = 2, WARPS = 1;
+    const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
+    mmq_dense_kv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
+        Wk.data, Wk.scales, Wv.data, Wv.scales, rb, ds, rk, rv, K, x.q, x.ds, T, yk, yv);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_gate_up_swiglu_q4k(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
+                               ActQ8 out_q8, cudaStream_t stream) {
     const int64_t rows = W_gate.rows();
     const int     K    = static_cast<int>(W_gate.ne[0]);
-    constexpr int NT = 2, WARPS = 4;
-    const size_t  smem_b = std::max(mmq::smem_bytes(NT), static_cast<size_t>(8 * NT * 16 * WARPS) * sizeof(float));
-    const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
-                       static_cast<unsigned>((rows + 16 * WARPS - 1) / (16 * WARPS)));
-    mmq_gate_up_swiglu_q4k_t16_kernel<NT, WARPS><<<grid, WARPS * 32, smem_b, stream>>>(
-        W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
-        W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
+    auto          go   = [&](auto nt_c, auto hw_c) {
+        constexpr int NT         = decltype(nt_c)::value;
+        constexpr int HALF_WARPS = decltype(hw_c)::value;
+        const size_t  smem_b     = std::max(mmq::smem_bytes_q4k_split2_2stage(NT, HALF_WARPS),
+                                            static_cast<size_t>(8 * NT * 16 * HALF_WARPS) * sizeof(float));
+        const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
+                           static_cast<unsigned>((rows + 16 * HALF_WARPS - 1) / (16 * HALF_WARPS)));
+        mmq_gate_up_swiglu_q4k_kernel<NT, HALF_WARPS><<<grid, 2 * HALF_WARPS * 32, smem_b, stream>>>(
+            W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
+            W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
+    };
+    go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     CUDA_CHECK(cudaGetLastError());
 }
 
 void matvec_gate_up_swiglu_q8(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, ActQ8 out_q8,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, float* /*y_mid*/) {
     const int64_t  K    = W_gate.ne[0];
     const int64_t  rows = W_gate.rows();
     const unsigned grid = static_cast<unsigned>((rows + 31) / 32);
-    auto           go   = [&](auto type_c) {
+    if (W_gate.type == GGML_TYPE_Q4_K) {
+        const int n_chunks = static_cast<int>(K / Chunk<GGML_TYPE_Q4_K>::kValues);
+        matvec_gate_up_swiglu_q4k_nr2_kernel<<<grid, 512, 0, stream>>>(
+            W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
+            W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, x.q, x.ds, out_q8.q, out_q8.ds, n_chunks);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    auto go = [&](auto type_c) {
         constexpr uint32_t TYPE     = decltype(type_c)::value;
         const int          n_chunks = static_cast<int>(K / Chunk<TYPE>::kValues);
-        matvec_gate_up_swiglu_q8_kernel<TYPE><<<grid, 256, 0, stream>>>(
+        matvec_gate_up_swiglu_q8_kernel<TYPE><<<grid, 128, 0, stream>>>(
             W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
             W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, x.q, x.ds, out_q8.q, out_q8.ds, n_chunks);
     };
@@ -847,13 +1298,20 @@ Gemm::Gemm(cudaStream_t stream) : stream_(stream) {
     cublasHandle_t h = nullptr;
     CUBLAS_CHECK(cublasCreate(&h));
     handle_ = h;
-    CUBLAS_CHECK(cublasSetStream(h, stream));
-    // Pre-allocate 4 MiB cuBLAS workspace so cublasGemmEx never allocates during CUDA Graph capture.
-    CUDA_CHECK(cudaMalloc(&cublas_ws_, 4ull << 20));
-    CUBLAS_CHECK(cublasSetWorkspace(h, cublas_ws_, 4ull << 20));
-    // Pre-allocate 8 MiB deterministic Split-K reduction buffer (zero mallocs during CUDA Graph capture!).
-    split_cap_ = 2ull << 20; // 2,097,152 floats = 8 MiB
-    CUDA_CHECK(cudaMalloc(&split_, split_cap_ * sizeof(float)));
+    try {
+        CUBLAS_CHECK(cublasSetStream(h, stream));
+        // Pre-allocate 4 MiB cuBLAS workspace so cublasGemmEx never allocates during CUDA Graph capture.
+        CUDA_CHECK(cudaMalloc(&cublas_ws_, 4ull << 20));
+        CUBLAS_CHECK(cublasSetWorkspace(h, cublas_ws_, 4ull << 20));
+        // Pre-allocate 8 MiB deterministic Split-K reduction buffer (zero mallocs during CUDA Graph capture!).
+        split_cap_ = 2ull << 20; // 2,097,152 floats = 8 MiB
+        CUDA_CHECK(cudaMalloc(&split_, split_cap_ * sizeof(float)));
+    } catch (...) {
+        if (split_) cudaFree(split_);
+        if (cublas_ws_) cudaFree(cublas_ws_);
+        if (handle_) cublasDestroy(static_cast<cublasHandle_t>(handle_));
+        throw;
+    }
 }
 
 Gemm::~Gemm() {
@@ -892,6 +1350,34 @@ void Gemm::run(const DeviceTensor& W, const Act& x, int T, float* y) {
     CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows), T, static_cast<int>(K), &alpha,
                               W.data, dtype, static_cast<int>(K), xp, dtype, static_cast<int>(K), &beta, y, CUDA_R_32F,
                               static_cast<int>(rows), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
+int Gemm::run_splitk(const DeviceTensor& W, const Act& x, int T, float* y, const float** out_src, size_t* out_stride) {
+    const int64_t rows = W.rows();
+    if (W.type != GGML_TYPE_F32 && W.type != GGML_TYPE_BF16 && T > kMaxMatvecT) {
+        int sk = 1;
+        switch (W.type) {
+            case GGML_TYPE_Q8_0:
+                sk = launch_matmul_q8<GGML_TYPE_Q8_0>(W, x.q8, T, y, stream_, split_, split_cap_, true);
+                break;
+            case GGML_TYPE_Q4_K:
+                sk = launch_matmul_q8<GGML_TYPE_Q4_K>(W, x.q8, T, y, stream_, split_, split_cap_, true);
+                break;
+            case GGML_TYPE_Q6_K:
+                sk = launch_matmul_q8<GGML_TYPE_Q6_K>(W, x.q8, T, y, stream_, split_, split_cap_, true);
+                break;
+            default:
+                throw std::runtime_error(strfmt("matmul: %s weights are not quantized", ggml_type_name(W.type).c_str()));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        *out_src    = (sk > 1) ? split_ : y;
+        *out_stride = (sk > 1) ? (static_cast<size_t>(T) * static_cast<size_t>(rows)) : 0;
+        return sk;
+    }
+    run(W, x, T, y);
+    *out_src    = y;
+    *out_stride = 0;
+    return 1;
 }
 
 } // namespace glimmer

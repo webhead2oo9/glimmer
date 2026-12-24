@@ -10,10 +10,13 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace glimmer {
@@ -36,7 +39,8 @@ public:
         bool        use_graphs       = true;   // CUDA Graph capture for decode
         std::string dflash_path;               // optional DFlash-2 GGUF path (e.g. dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
         int         dflash_n_draft   = 15;     // max draft tokens per block (<= block_size - 1 = 15)
-        double      ram_cache_gb     = 16.0;   // host-RAM multi-session KV pool capacity in GiB (0 = disabled; 16 GiB fits 4x 256K FP16 or 25+ 40K subagents)
+        double      ram_cache_gb     = 16.0;   // host-RAM multi-session KV pool capacity in GiB (0 = disabled; 16 GiB fits 4x 256K FP16 or 8x 256K --cache-ram-fp8)
+        bool        ram_cache_fp8    = false;  // 8-bit block-scaled host-RAM KV snapshots (keeps 100% FP16 KV in VRAM; ~1.9x faster DMA & 2x capacity)
     };
 
     Engine(const GgufFile& f, const GlimmerConfig& c, const Options& o);
@@ -98,6 +102,7 @@ public:
     uint64_t             dflash_accepted() const { return dflash_accepted_; }
     void                 reset_dflash_stats() { dflash_steps_ = dflash_drafted_ = dflash_accepted_ = 0; }
     int                  kv_len() const { return kv_len_; }
+    bool                 ram_cache_fp8() const { return ram_cache_fp8_; }
     uint64_t             ram_cache_cap_bytes() const { return ram_cache_cap_bytes_; }
     uint64_t             ram_cache_used_bytes() const { return ram_cache_used_bytes_; }
     size_t               ram_cache_sessions() const { return ram_cache_.size(); }
@@ -127,13 +132,18 @@ private:
         float*    dump_tmp   = nullptr; // [T, n_embd] optional scratch for parity dumps
     };
 
+    static constexpr int kDmaSlots = 4;
+
     struct Shard {
-        int                   device   = 0;
-        uint32_t              first    = 0;
-        uint32_t              last     = 0;
-        cudaStream_t          stream    = nullptr;
-        cudaEvent_t           ev_done   = nullptr;
-        cudaEvent_t           dma_ev[2] = {};
+        int                   device              = 0;
+        uint32_t              first               = 0;
+        uint32_t              last                = 0;
+        cudaStream_t          stream              = nullptr;
+        cudaStream_t          dma_stream          = nullptr;
+        cudaEvent_t           ev_done             = nullptr;
+        cudaEvent_t           dma_ev[kDmaSlots]   = {};
+        cudaEvent_t           stage_ev[kDmaSlots] = {};
+        uint8_t*              dma_dev_stage       = nullptr;
         std::unique_ptr<Gemm> gemm;
 
         std::vector<KvCache>  kv;          // indexed by [il - first]
@@ -153,12 +163,15 @@ private:
     Buffers  alloc_bufs(int T);
 
     void run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, int host_pos = -1,
-                   float* tap_feats = nullptr);
-    void run_shard_layers(Shard& s, Buffers& b, int T, Dumper* dump, int host_pos = -1, float* tap_feats = nullptr);
-    void run_head(Shard& main, Buffers& b, int T, bool all_tokens, Dumper* dump);
+                   float* tap_feats = nullptr, bool pre_norm_ready = false, const DeviceTensor* next_pre_norm = nullptr,
+                   bool next_need_f32 = false, int next_tap_slot = -1);
+    void run_shard_layers(Shard& s, Buffers& b, int T, Dumper* dump, int host_pos = -1, float* tap_feats = nullptr,
+                          const DeviceTensor* final_pre_norm = nullptr, bool final_need_f32 = false);
+    void run_head(Shard& main, Buffers& b, int T, bool all_tokens, Dumper* dump, bool pre_norm_ready = false);
     void ensure_graphs();
     void ensure_dflash_graph(bool greedy);
     void destroy_graphs();
+    void cleanup() noexcept;
 
     // Host-RAM multi-session KV snapshot pool (double-buffered pinned DMA)
     struct RawBytes {
@@ -210,29 +223,46 @@ private:
         uint64_t               last_used = 0;
         int                    kv_len    = 0;
         int                    df_kv_len = 0;
+        bool                   fp8       = false;
         std::vector<int32_t>   tokens;
         std::vector<ImageSpan> spans;
         RawBytes               data;
+    };
+    struct CopyOp {
+        uint8_t*       dst = nullptr;
+        const uint8_t* src = nullptr;
+        size_t         len = 0;
     };
     struct DmaSlice {
         void*    dev  = nullptr;
         uint8_t* host = nullptr;
         size_t   len  = 0;
     };
-    size_t snapshot_bytes(int kv_len, int df_kv_len) const;
-    void   dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices);
-    void   dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices);
-    void   evict_ram_cache_to(uint64_t target_bytes, uint64_t protect_id1, uint64_t protect_id2 = 0);
-    void   save_gpu_to_ram_cache(uint64_t protect_id = 0);
-    void   restore_ram_snapshot(const KvSnapshot& snap, int restore_len);
+    struct Fp8DmaSlice {
+        __half*  dev      = nullptr;
+        uint8_t* host_q   = nullptr;
+        uint8_t* host_d   = nullptr;
+        size_t   n_blocks = 0;
+    };
+    uint8_t* shard_stage_slot(Shard& s, int slot) const;
+    size_t   snapshot_bytes(int kv_len, int df_kv_len, bool fp8) const;
+    void     parallel_memcpy(std::span<const CopyOp> ops, size_t total_bytes);
+    void     dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices);
+    void     dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices);
+    void     dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices);
+    void     dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices);
+    void     evict_ram_cache_to(uint64_t target_bytes, uint64_t protect_id1, uint64_t protect_id2 = 0);
+    void     save_gpu_to_ram_cache(uint64_t protect_id = 0);
+    void     restore_ram_snapshot(const KvSnapshot& snap, int restore_len);
 
     GlimmerConfig                  c_;
-    uint32_t                       split_     = 0;
-    int                            max_ctx_   = 0;
-    int                            chunk_     = 512;
-    int                            swa_ring_  = 4096;
-    bool                           kv_q8_     = false;
-    bool                           use_graphs_ = true;
+    uint32_t                       split_         = 0;
+    int                            max_ctx_       = 0;
+    int                            chunk_         = 512;
+    int                            swa_ring_      = 4096;
+    bool                           kv_q8_         = false;
+    bool                           ram_cache_fp8_ = false;
+    bool                           use_graphs_    = true;
 
     PinnedTable                    tok_embd_;
     std::unique_ptr<ModelWeights>  weights_;
@@ -307,8 +337,18 @@ private:
     uint64_t                       ram_cache_hits_       = 0;
     uint64_t                       ram_cache_saves_      = 0;
     std::vector<KvSnapshot>        ram_cache_;
-    uint8_t*                       dma_pin_[2]           = {};
+    uint8_t*                       dma_pin_[kDmaSlots]   = {};
     size_t                         dma_chunk_bytes_      = 0;
+    std::vector<std::thread>       dma_workers_;
+    std::mutex                     dma_mu_;
+    std::condition_variable        dma_cv_;
+    std::condition_variable        dma_done_cv_;
+    const CopyOp*                  dma_ops_              = nullptr;
+    size_t                         dma_ops_count_        = 0;
+    size_t                         dma_total_bytes_      = 0;
+    uint64_t                       dma_gen_              = 0;
+    int                            dma_done_             = 0;
+    bool                           dma_stop_             = false;
 
     // Track all cudaMalloc allocations for clean teardown
     std::vector<std::pair<int, void*>> allocs_;

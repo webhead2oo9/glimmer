@@ -25,6 +25,42 @@ __global__ void copy_tap_kernel(const float* __restrict__ h, float* __restrict__
     }
 }
 
+// Per-32-element symmetric 8-bit + FP16-scale host-RAM KV snapshot compressor/decompressor (--cache-ram-fp8).
+// Keeps 100% FP16 KV in VRAM while cutting PCIe H2D/D2H traffic and DDR5 footprint by 1.882x (34 B vs 64 B)!
+__global__ void __launch_bounds__(256) kv_fp8_compress_kernel(const __half* __restrict__ src,
+                                                              int8_t* __restrict__ dst_q, __half* __restrict__ dst_d,
+                                                              size_t n_blocks) {
+    const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (blk >= n_blocks) return;
+    const int   lane = threadIdx.x & 31;
+    const float v    = __half2float(src[blk * 32 + lane]);
+    float       amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const __half dh  = __float2half_rn(amax * (1.0f / 127.0f));
+    const float  dr  = __half2float(dh);
+    const float  inv = (dr > 0.0f) ? (1.0f / dr) : 0.0f;
+    const int    qi  = max(-127, min(127, __float2int_rn(v * inv)));
+    dst_q[blk * 32 + lane] = static_cast<int8_t>(qi);
+    if (lane == 0) dst_d[blk] = dh;
+}
+
+__global__ void __launch_bounds__(256) kv_fp8_decompress_kernel(const int8_t* __restrict__ src_q,
+                                                                const __half* __restrict__ src_d,
+                                                                __half* __restrict__ dst, size_t n_blocks) {
+    const size_t idx4 = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t blk  = idx4 >> 3;
+    if (blk >= n_blocks) return;
+    const float    d   = __half2float(src_d[blk]);
+    const uint32_t raw = reinterpret_cast<const uint32_t*>(src_q)[idx4];
+    const int8_t*  q   = reinterpret_cast<const int8_t*>(&raw);
+    uint2          out;
+    __half2*       h2 = reinterpret_cast<__half2*>(&out);
+    h2[0]             = __floats2half2_rn(static_cast<float>(q[0]) * d, static_cast<float>(q[1]) * d);
+    h2[1]             = __floats2half2_rn(static_cast<float>(q[2]) * d, static_cast<float>(q[3]) * d);
+    reinterpret_cast<uint2*>(dst)[idx4] = out;
+}
+
 __global__ void copy_draft_to_seq_dev_kernel(int32_t* __restrict__ seq, const int32_t* __restrict__ draft,
                                              const int32_t* __restrict__ d_pos, int B) {
     const int i = threadIdx.x;
@@ -107,7 +143,7 @@ uint32_t Engine::choose_split(const GgufFile& f, const Options& o) const {
     uint64_t used_main =
         estimate_weight_bytes(f, c_, c_.n_layer, c_.n_layer, true) + estimate_scratch_bytes(c_, o.chunk, true);
     if (!o.dflash_path.empty()) {
-        used_main += 2400ull << 20; // 1.75 GiB DFlash2 weights + 80 MiB SWA KV + ~550 MiB verify/tap/logits_blk scratch
+        used_main += 2200ull << 20; // 1.75 GiB DFlash2 weights + 80 MiB SWA KV + ~350 MiB verify/tap/logits_blk scratch
     }
 
     uint32_t split = c_.n_layer;
@@ -154,6 +190,7 @@ Engine::Engine(const GgufFile& f, const GlimmerConfig& c, const Options& o)
       chunk_(std::max(o.chunk, 1)),
       swa_ring_(o.swa_ring),
       kv_q8_(o.kv_q8),
+      ram_cache_fp8_(o.ram_cache_fp8 && !o.kv_q8),
       use_graphs_(o.use_graphs),
       tok_embd_(f, f.tensor("token_embd.weight"), o.io_threads) {
     if (max_ctx_ <= 0) throw std::runtime_error("max_ctx must be > 0");
@@ -164,178 +201,339 @@ Engine::Engine(const GgufFile& f, const GlimmerConfig& c, const Options& o)
         swa_ring_ = r;
     }
 
-    split_   = choose_split(f, o);
-    weights_ = std::make_unique<ModelWeights>(f, c_, o.io_threads, split_, o.dev_early, o.dev_main);
+    try {
+        split_   = choose_split(f, o);
+        weights_ = std::make_unique<ModelWeights>(f, c_, o.io_threads, split_, o.dev_early, o.dev_main);
 
-    if (split_ > 0) {
-        shards_.resize(2);
-        shards_[0].device = o.dev_early;
-        shards_[0].first  = 0;
-        shards_[0].last   = split_;
-        shards_[1].device = o.dev_main;
-        shards_[1].first  = split_;
-        shards_[1].last   = c_.n_layer;
-    } else {
-        shards_.resize(1);
-        shards_[0].device = o.dev_main;
-        shards_[0].first  = 0;
-        shards_[0].last   = c_.n_layer;
-    }
+        if (split_ > 0) {
+            shards_.resize(2);
+            shards_[0].device = o.dev_early;
+            shards_[0].first  = 0;
+            shards_[0].last   = split_;
+            shards_[1].device = o.dev_main;
+            shards_[1].first  = split_;
+            shards_[1].last   = c_.n_layer;
+        } else {
+            shards_.resize(1);
+            shards_[0].device = o.dev_main;
+            shards_[0].first  = 0;
+            shards_[0].last   = c_.n_layer;
+        }
 
-    // Shared mapped pinned sequence token array (accessible from both GPUs and host)
-    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_seq_),
-                             static_cast<size_t>(max_ctx_ + 2) * sizeof(int32_t),
-                             cudaHostAllocMapped | cudaHostAllocPortable));
-    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_seq_), h_seq_, 0));
+        // Shared mapped pinned sequence token array (accessible from both GPUs and host)
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_seq_),
+                                 static_cast<size_t>(max_ctx_ + 2) * sizeof(int32_t),
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_seq_), h_seq_, 0));
 
-    for (Shard& s : shards_) {
-        CUDA_CHECK(cudaSetDevice(s.device));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_done, cudaEventDisableTiming));
-        for (int b = 0; b < 2; ++b) CUDA_CHECK(cudaEventCreateWithFlags(&s.dma_ev[b], cudaEventDisableTiming));
-        s.gemm = std::make_unique<Gemm>(s.stream);
+        for (Shard& s : shards_) {
+            CUDA_CHECK(cudaSetDevice(s.device));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&s.dma_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_done, cudaEventDisableTiming));
+            for (int b = 0; b < kDmaSlots; ++b) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&s.dma_ev[b], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&s.stage_ev[b], cudaEventDisableTiming));
+            }
+            s.gemm = std::make_unique<Gemm>(s.stream);
 
-        const uint32_t nl = s.last - s.first;
-        s.kv.resize(nl);
-        for (uint32_t i = 0; i < nl; ++i) {
-            const uint32_t il     = s.first + i;
-            const bool     is_swa = c_.is_swa[il] != 0;
-            const size_t   cells  = static_cast<size_t>(is_swa ? swa_ring_ : max_ctx_);
-            const size_t   elems  = cells * c_.kv_dim();
-            KvCache&       kv     = s.kv[i];
-            kv.q8                 = kv_q8_;
-            kv.ring_cap           = is_swa ? swa_ring_ : 0;
-            if (kv_q8_) {
-                kv.k  = alloc_as<int8_t>(elems);
-                kv.v  = alloc_as<int8_t>(elems);
-                kv.ks = alloc_as<__half>(elems / kKvBlock);
-                kv.vs = alloc_as<__half>(elems / kKvBlock);
-                s.kv_bytes += 2 * (elems + (elems / kKvBlock) * sizeof(__half));
-            } else {
-                kv.k = alloc_as<__half>(elems);
-                kv.v = alloc_as<__half>(elems);
-                s.kv_bytes += 2 * elems * sizeof(__half);
+            const uint32_t nl = s.last - s.first;
+            s.kv.resize(nl);
+            uint32_t n_swa_l = 0;
+            for (uint32_t i = 0; i < nl; ++i) {
+                if (c_.is_swa[s.first + i] != 0) ++n_swa_l;
+            }
+            const size_t swa_elems = static_cast<size_t>(swa_ring_) * c_.kv_dim();
+            int8_t*      swa_q8_v  = (kv_q8_ && n_swa_l > 0) ? alloc_as<int8_t>(2 * static_cast<size_t>(n_swa_l) * swa_elems) : nullptr;
+            __half*      swa_q8_s  = (kv_q8_ && n_swa_l > 0) ? alloc_as<__half>(2 * static_cast<size_t>(n_swa_l) * (swa_elems / kKvBlock)) : nullptr;
+            __half*      swa_fp16  = (!kv_q8_ && n_swa_l > 0) ? alloc_as<__half>(2 * static_cast<size_t>(n_swa_l) * swa_elems) : nullptr;
+            size_t       swa_idx   = 0;
+
+            for (uint32_t i = 0; i < nl; ++i) {
+                const uint32_t il     = s.first + i;
+                const bool     is_swa = c_.is_swa[il] != 0;
+                const size_t   cells  = static_cast<size_t>(is_swa ? swa_ring_ : max_ctx_);
+                const size_t   elems  = cells * c_.kv_dim();
+                KvCache&       kv     = s.kv[i];
+                kv.q8                 = kv_q8_;
+                kv.ring_cap           = is_swa ? swa_ring_ : 0;
+                if (kv_q8_) {
+                    if (is_swa) {
+                        const size_t se = swa_elems / kKvBlock;
+                        kv.k            = swa_q8_v + (2 * swa_idx) * swa_elems;
+                        kv.v            = swa_q8_v + (2 * swa_idx + 1) * swa_elems;
+                        kv.ks           = swa_q8_s + (2 * swa_idx) * se;
+                        kv.vs           = swa_q8_s + (2 * swa_idx + 1) * se;
+                        ++swa_idx;
+                    } else {
+                        kv.k  = alloc_as<int8_t>(elems);
+                        kv.v  = alloc_as<int8_t>(elems);
+                        kv.ks = alloc_as<__half>(elems / kKvBlock);
+                        kv.vs = alloc_as<__half>(elems / kKvBlock);
+                    }
+                    s.kv_bytes += 2 * (elems + (elems / kKvBlock) * sizeof(__half));
+                } else {
+                    if (is_swa) {
+                        kv.k = swa_fp16 + (2 * swa_idx) * swa_elems;
+                        kv.v = swa_fp16 + (2 * swa_idx + 1) * swa_elems;
+                        ++swa_idx;
+                    } else {
+                        kv.k = alloc_as<__half>(elems);
+                        kv.v = alloc_as<__half>(elems);
+                    }
+                    s.kv_bytes += 2 * elems * sizeof(__half);
+                }
+            }
+            s.attn_scratch = alloc_f32(attention_scratch_floats(static_cast<int>(c_.n_head), static_cast<int>(c_.head_dim)));
+            s.d_pos        = alloc_as<int32_t>(1);
+            CUDA_CHECK(cudaMemsetAsync(s.d_pos, 0, sizeof(int32_t), s.stream));
+
+            s.step  = alloc_bufs(1);
+            s.batch = alloc_bufs(chunk_);
+        }
+
+        // Main shard (last shard: RTX 4090) owns logits, argmax, sampling
+        Shard& main = shards_.back();
+        CUDA_CHECK(cudaSetDevice(main.device));
+        d_n_prompt_     = alloc_as<int32_t>(1);
+        d_last_         = alloc_as<int32_t>(1);
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_last_), sizeof(int32_t), cudaHostAllocDefault));
+        logits_         = alloc_f32(c_.n_vocab);
+        argmax_v_       = alloc_f32(kArgmaxParts);
+        argmax_i_       = alloc_as<int32_t>(kArgmaxParts);
+        d_sample_       = alloc_as<SampleParams>(1);
+        sample_scratch_ = alloc_as<uint8_t>(sample_scratch_bytes(static_cast<int>(c_.n_vocab), 1));
+
+        // Dual-GPU mapped pinned handoff buffers (1 decode vector + 2 pipelined prefill chunks)
+        if (shards_.size() > 1) {
+            const size_t step_n  = c_.n_embd;
+            const size_t chunk_n = static_cast<size_t>(chunk_) * c_.n_embd;
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_xfer_), (step_n + 2 * chunk_n) * sizeof(float),
+                                     cudaHostAllocMapped | cudaHostAllocPortable));
+            CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_xfer_), h_xfer_, 0));
+            fwd_[0] = d_xfer_ + step_n;
+            fwd_[1] = d_xfer_ + step_n + chunk_n;
+
+            CUDA_CHECK(cudaSetDevice(shards_[0].device));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
+            for (int i = 0; i < 2; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&ev_fwd_w_[i], cudaEventDisableTiming));
+            CUDA_CHECK(cudaSetDevice(shards_[1].device));
+            for (int i = 0; i < 2; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&ev_fwd_r_[i], cudaEventDisableTiming));
+        }
+
+        // Optional DFlash-2 speculative drafter (resident on main GPU)
+        std::memset(tap_slot_, -1, sizeof(tap_slot_));
+        if (!o.dflash_path.empty()) {
+            CUDA_CHECK(cudaSetDevice(main.device));
+            dflash_         = std::make_unique<DFlash>(o.dflash_path, main.device, chunk_, o.io_threads);
+            const auto& dc  = dflash_->config();
+            dflash_n_draft_ = std::clamp(o.dflash_n_draft, 1, dc.block_size - 1);
+            n_tap_layers_   = static_cast<int>(dc.target_layers.size());
+            for (int k = 0; k < n_tap_layers_; ++k) {
+                if (dc.target_layers[k] < 64) tap_slot_[dc.target_layers[k]] = static_cast<int8_t>(k);
+            }
+            const size_t max_t  = static_cast<size_t>(std::max(chunk_, dc.block_size));
+            d_target_feats_     = alloc_f32(max_t * n_tap_layers_ * c_.n_embd);
+            logits_blk_         = alloc_f32(static_cast<size_t>(dc.block_size) * c_.n_vocab);
+            sample_scratch_blk_ = alloc_as<uint8_t>(sample_scratch_bytes(static_cast<int>(c_.n_vocab), dc.block_size));
+            d_draft_ids_        = alloc_as<int32_t>(dc.block_size);
+            d_verify_out_       = alloc_as<int32_t>(dc.block_size);
+            d_accepted_         = alloc_as<uint8_t>(dc.block_size);
+            d_q_ids_            = alloc_as<int32_t>(static_cast<size_t>(dc.block_size) * dc.selector_top_k);
+            d_q_probs_          = alloc_f32(static_cast<size_t>(dc.block_size) * dc.selector_top_k);
+            d_df_params_        = alloc_as<DFlashStepParams>(1);
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_draft_ids_), dc.block_size * sizeof(int32_t),
+                                     cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_verify_out_), dc.block_size * sizeof(int32_t),
+                                     cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_accepted_), dc.block_size * sizeof(uint8_t),
+                                     cudaHostAllocDefault));
+            if (shards_.size() > 1) {
+                CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_tap_xfer_),
+                                         max_t * n_tap_layers_ * c_.n_embd * sizeof(float),
+                                         cudaHostAllocMapped | cudaHostAllocPortable));
+                CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_tap_xfer_), h_tap_xfer_, 0));
             }
         }
-        s.attn_scratch = alloc_f32(attention_scratch_floats(static_cast<int>(c_.n_head), static_cast<int>(c_.head_dim)));
-        s.d_pos        = alloc_as<int32_t>(1);
-        CUDA_CHECK(cudaMemsetAsync(s.d_pos, 0, sizeof(int32_t), s.stream));
 
-        s.step  = alloc_bufs(1);
-        s.batch = alloc_bufs(chunk_);
-    }
-
-    // Main shard (last shard: RTX 4090) owns logits, argmax, sampling
-    Shard& main = shards_.back();
-    CUDA_CHECK(cudaSetDevice(main.device));
-    d_n_prompt_     = alloc_as<int32_t>(1);
-    d_last_         = alloc_as<int32_t>(1);
-    CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_last_), sizeof(int32_t), cudaHostAllocDefault));
-    logits_         = alloc_f32(c_.n_vocab);
-    argmax_v_       = alloc_f32(kArgmaxParts);
-    argmax_i_       = alloc_as<int32_t>(kArgmaxParts);
-    d_sample_       = alloc_as<SampleParams>(1);
-    sample_scratch_ = alloc_as<uint8_t>(sample_scratch_bytes(static_cast<int>(c_.n_vocab), 1));
-
-    // Dual-GPU mapped pinned handoff buffers (1 decode vector + 2 pipelined prefill chunks)
-    if (shards_.size() > 1) {
-        const size_t step_n  = c_.n_embd;
-        const size_t chunk_n = static_cast<size_t>(chunk_) * c_.n_embd;
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_xfer_), (step_n + 2 * chunk_n) * sizeof(float),
-                                 cudaHostAllocMapped | cudaHostAllocPortable));
-        CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_xfer_), h_xfer_, 0));
-        fwd_[0] = d_xfer_ + step_n;
-        fwd_[1] = d_xfer_ + step_n + chunk_n;
-
-        CUDA_CHECK(cudaSetDevice(shards_[0].device));
-        CUDA_CHECK(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
-        for (int i = 0; i < 2; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&ev_fwd_w_[i], cudaEventDisableTiming));
-        CUDA_CHECK(cudaSetDevice(shards_[1].device));
-        for (int i = 0; i < 2; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&ev_fwd_r_[i], cudaEventDisableTiming));
-    }
-
-    // Optional DFlash-2 speculative drafter (resident on main GPU)
-    std::memset(tap_slot_, -1, sizeof(tap_slot_));
-    if (!o.dflash_path.empty()) {
-        CUDA_CHECK(cudaSetDevice(main.device));
-        dflash_         = std::make_unique<DFlash>(o.dflash_path, main.device, chunk_, o.io_threads);
-        const auto& dc  = dflash_->config();
-        dflash_n_draft_ = std::clamp(o.dflash_n_draft, 1, dc.block_size - 1);
-        n_tap_layers_   = static_cast<int>(dc.target_layers.size());
-        for (int k = 0; k < n_tap_layers_; ++k) {
-            if (dc.target_layers[k] < 64) tap_slot_[dc.target_layers[k]] = static_cast<int8_t>(k);
+        if (o.ram_cache_gb > 0.0) {
+            ram_cache_cap_bytes_ = static_cast<uint64_t>(o.ram_cache_gb * kGiB);
+            dma_chunk_bytes_     = 16ull << 20; // 4 x 16 MiB = 64 MiB pinned 4-slot DMA ring
+            for (int b = 0; b < kDmaSlots; ++b) {
+                CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dma_pin_[b]), dma_chunk_bytes_, cudaHostAllocPortable));
+            }
+            if (ram_cache_fp8_) {
+                const size_t ffn_b = static_cast<size_t>(chunk_) * c_.n_ff * sizeof(float);
+                if (ffn_b < 2 * dma_chunk_bytes_) {
+                    for (Shard& s : shards_) {
+                        CUDA_CHECK(cudaSetDevice(s.device));
+                        s.dma_dev_stage = alloc_as<uint8_t>(kDmaSlots * dma_chunk_bytes_);
+                    }
+                }
+            }
+            constexpr int kHelpers = 3; // caller + 3 helpers = 4 parallel DDR5 memcpy threads (~55-65 GB/s!)
+            dma_workers_.reserve(kHelpers);
+            for (int w = 0; w < kHelpers; ++w) {
+                const int tid = w + 1;
+                dma_workers_.emplace_back([this, tid]() {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        const CopyOp* ops   = nullptr;
+                        size_t        n_ops = 0;
+                        size_t        total = 0;
+                        {
+                            std::unique_lock<std::mutex> lk(dma_mu_);
+                            dma_cv_.wait(lk, [&]() { return dma_stop_ || dma_gen_ != seen; });
+                            if (dma_stop_) return;
+                            seen  = dma_gen_;
+                            ops   = dma_ops_;
+                            n_ops = dma_ops_count_;
+                            total = dma_total_bytes_;
+                        }
+                        constexpr int kThreads = kHelpers + 1;
+                        const size_t  b0       = (total * static_cast<size_t>(tid)) / kThreads;
+                        const size_t  b1       = (total * static_cast<size_t>(tid + 1)) / kThreads;
+                        size_t        cur      = 0;
+                        for (size_t i = 0; i < n_ops; ++i) {
+                            const size_t next = cur + ops[i].len;
+                            if (next > b0 && cur < b1) {
+                                const size_t s = (b0 > cur) ? (b0 - cur) : 0;
+                                const size_t e = (b1 < next) ? (b1 - cur) : ops[i].len;
+                                std::memcpy(ops[i].dst + s, ops[i].src + s, e - s);
+                            }
+                            cur = next;
+                            if (cur >= b1) break;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(dma_mu_);
+                            if (++dma_done_ == kHelpers) dma_done_cv_.notify_one();
+                        }
+                    }
+                });
+            }
         }
-        const size_t max_t  = static_cast<size_t>(std::max(chunk_, dc.block_size));
-        d_target_feats_     = alloc_f32(max_t * n_tap_layers_ * c_.n_embd);
-        logits_blk_         = alloc_f32(static_cast<size_t>(dc.block_size) * c_.n_vocab);
-        sample_scratch_blk_ = alloc_as<uint8_t>(sample_scratch_bytes(static_cast<int>(c_.n_vocab), dc.block_size));
-        d_draft_ids_        = alloc_as<int32_t>(dc.block_size);
-        d_verify_out_       = alloc_as<int32_t>(dc.block_size);
-        d_accepted_         = alloc_as<uint8_t>(dc.block_size);
-        d_q_ids_            = alloc_as<int32_t>(static_cast<size_t>(dc.block_size) * dc.selector_top_k);
-        d_q_probs_          = alloc_f32(static_cast<size_t>(dc.block_size) * dc.selector_top_k);
-        d_df_params_        = alloc_as<DFlashStepParams>(1);
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_draft_ids_), dc.block_size * sizeof(int32_t),
-                                 cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_verify_out_), dc.block_size * sizeof(int32_t),
-                                 cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_accepted_), dc.block_size * sizeof(uint8_t),
-                                 cudaHostAllocDefault));
-        if (shards_.size() > 1) {
-            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h_tap_xfer_),
-                                     max_t * n_tap_layers_ * c_.n_embd * sizeof(float),
-                                     cudaHostAllocMapped | cudaHostAllocPortable));
-            CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_tap_xfer_), h_tap_xfer_, 0));
-        }
-    }
 
-    if (o.ram_cache_gb > 0.0) {
-        ram_cache_cap_bytes_ = static_cast<uint64_t>(o.ram_cache_gb * kGiB);
-        dma_chunk_bytes_     = 16ull << 20; // 2 x 16 MiB = 32 MiB pinned double-buffered DMA staging (L3-friendly)
-        for (int b = 0; b < 2; ++b) {
-            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dma_pin_[b]), dma_chunk_bytes_, cudaHostAllocPortable));
-        }
+        CUDA_CHECK(cudaSetDevice(shards_.back().device));
+        reset();
+    } catch (...) {
+        cleanup();
+        throw;
     }
-
-    CUDA_CHECK(cudaSetDevice(shards_.back().device));
-    reset();
 }
 
-Engine::~Engine() {
+void Engine::cleanup() noexcept {
+    if (!dma_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(dma_mu_);
+            dma_stop_ = true;
+            ++dma_gen_;
+        }
+        dma_cv_.notify_all();
+        for (std::thread& t : dma_workers_) {
+            if (t.joinable()) t.join();
+        }
+        dma_workers_.clear();
+    }
     destroy_graphs();
     dflash_.reset();
     for (int i = 0; i < 2; ++i) {
-        if (ev_fwd_w_[i]) cudaEventDestroy(ev_fwd_w_[i]);
-        if (ev_fwd_r_[i]) cudaEventDestroy(ev_fwd_r_[i]);
-        if (dma_pin_[i]) cudaFreeHost(dma_pin_[i]);
+        if (ev_fwd_w_[i]) {
+            cudaEventDestroy(ev_fwd_w_[i]);
+            ev_fwd_w_[i] = nullptr;
+        }
+        if (ev_fwd_r_[i]) {
+            cudaEventDestroy(ev_fwd_r_[i]);
+            ev_fwd_r_[i] = nullptr;
+        }
     }
-    if (ev_step_) cudaEventDestroy(ev_step_);
+    for (int b = 0; b < kDmaSlots; ++b) {
+        if (dma_pin_[b]) {
+            cudaFreeHost(dma_pin_[b]);
+            dma_pin_[b] = nullptr;
+        }
+    }
+    if (ev_step_) {
+        cudaEventDestroy(ev_step_);
+        ev_step_ = nullptr;
+    }
     for (Shard& s : shards_) {
         cudaSetDevice(s.device);
         s.gemm.reset();
-        for (int b = 0; b < 2; ++b) {
-            if (s.dma_ev[b]) cudaEventDestroy(s.dma_ev[b]);
+        for (int b = 0; b < kDmaSlots; ++b) {
+            if (s.dma_ev[b]) {
+                cudaEventDestroy(s.dma_ev[b]);
+                s.dma_ev[b] = nullptr;
+            }
+            if (s.stage_ev[b]) {
+                cudaEventDestroy(s.stage_ev[b]);
+                s.stage_ev[b] = nullptr;
+            }
         }
-        if (s.ev_done) cudaEventDestroy(s.ev_done);
-        if (s.stream) cudaStreamDestroy(s.stream);
+        if (s.ev_done) {
+            cudaEventDestroy(s.ev_done);
+            s.ev_done = nullptr;
+        }
+        if (s.dma_stream) {
+            cudaStreamDestroy(s.dma_stream);
+            s.dma_stream = nullptr;
+        }
+        if (s.stream) {
+            cudaStreamDestroy(s.stream);
+            s.stream = nullptr;
+        }
     }
     if (!shards_.empty()) {
         cudaSetDevice(shards_[0].device);
-        if (d_mm_embd_) cudaFree(d_mm_embd_);
-        if (d_mm_idx_) cudaFree(d_mm_idx_);
+        if (d_mm_embd_) {
+            cudaFree(d_mm_embd_);
+            d_mm_embd_ = nullptr;
+        }
+        if (d_mm_idx_) {
+            cudaFree(d_mm_idx_);
+            d_mm_idx_ = nullptr;
+        }
     }
     for (const auto& [dev, p] : allocs_) {
-        cudaSetDevice(dev);
-        cudaFree(p);
+        if (p) {
+            cudaSetDevice(dev);
+            cudaFree(p);
+        }
     }
-    if (h_tap_xfer_) cudaFreeHost(h_tap_xfer_);
-    if (h_draft_ids_) cudaFreeHost(h_draft_ids_);
-    if (h_verify_out_) cudaFreeHost(h_verify_out_);
-    if (h_accepted_) cudaFreeHost(h_accepted_);
-    if (h_last_) cudaFreeHost(h_last_);
-    if (h_xfer_) cudaFreeHost(h_xfer_);
-    if (h_seq_) cudaFreeHost(h_seq_);
+    allocs_.clear();
+    weights_.reset();
+    if (h_tap_xfer_) {
+        cudaFreeHost(h_tap_xfer_);
+        h_tap_xfer_ = nullptr;
+    }
+    if (h_draft_ids_) {
+        cudaFreeHost(h_draft_ids_);
+        h_draft_ids_ = nullptr;
+    }
+    if (h_verify_out_) {
+        cudaFreeHost(h_verify_out_);
+        h_verify_out_ = nullptr;
+    }
+    if (h_accepted_) {
+        cudaFreeHost(h_accepted_);
+        h_accepted_ = nullptr;
+    }
+    if (h_last_) {
+        cudaFreeHost(h_last_);
+        h_last_ = nullptr;
+    }
+    if (h_xfer_) {
+        cudaFreeHost(h_xfer_);
+        h_xfer_ = nullptr;
+    }
+    if (h_seq_) {
+        cudaFreeHost(h_seq_);
+        h_seq_ = nullptr;
+    }
     cudaSetDevice(0);
+}
+
+Engine::~Engine() {
+    cleanup();
 }
 
 void Engine::destroy_graphs() {
@@ -405,10 +603,54 @@ void Engine::reset() {
     CUDA_CHECK(cudaSetDevice(shards_.back().device));
 }
 
-size_t Engine::snapshot_bytes(int kv_len, int df_kv_len) const {
-    const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
-                                    : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
-    const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
+uint8_t* Engine::shard_stage_slot(Shard& s, int slot) const {
+    if (s.dma_dev_stage != nullptr) {
+        return s.dma_dev_stage + static_cast<size_t>(slot) * dma_chunk_bytes_;
+    }
+    // Zero-VRAM reuse of transient prefill FFN buffers (each >= 40.9 MiB at chunk=512 >= 2 x 16 MiB)!
+    uint8_t* base = reinterpret_cast<uint8_t*>((slot < 2) ? s.batch.ffn_gate : s.batch.ffn_up);
+    return base + static_cast<size_t>(slot & 1) * dma_chunk_bytes_;
+}
+
+void Engine::parallel_memcpy(std::span<const CopyOp> ops, size_t total_bytes) {
+    if (ops.empty() || total_bytes == 0) return;
+    if (dma_workers_.empty() || total_bytes < (512ull << 10)) {
+        for (const CopyOp& op : ops) {
+            if (op.len > 0) std::memcpy(op.dst, op.src, op.len);
+        }
+        return;
+    }
+    const int n_threads = static_cast<int>(dma_workers_.size()) + 1;
+    {
+        std::lock_guard<std::mutex> lk(dma_mu_);
+        dma_ops_         = ops.data();
+        dma_ops_count_   = ops.size();
+        dma_total_bytes_ = total_bytes;
+        dma_done_        = 0;
+        ++dma_gen_;
+    }
+    dma_cv_.notify_all();
+
+    const size_t b1  = total_bytes / static_cast<size_t>(n_threads);
+    size_t       cur = 0;
+    for (const CopyOp& op : ops) {
+        const size_t next = cur + op.len;
+        if (next > 0 && cur < b1) {
+            const size_t e = (b1 < next) ? (b1 - cur) : op.len;
+            std::memcpy(op.dst, op.src, e);
+        }
+        cur = next;
+        if (cur >= b1) break;
+    }
+
+    std::unique_lock<std::mutex> lk(dma_mu_);
+    dma_done_cv_.wait(lk, [&]() { return dma_done_ == static_cast<int>(dma_workers_.size()); });
+}
+
+size_t Engine::snapshot_bytes(int kv_len, int df_kv_len, bool fp8) const {
+    const size_t row_val_b = (kv_q8_ || fp8) ? static_cast<size_t>(c_.kv_dim())
+                                             : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
+    const size_t row_scl_b = (kv_q8_ || fp8) ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
     const size_t n_swa     = static_cast<size_t>(std::min(kv_len, swa_ring_));
     size_t       total     = 0;
     for (const Shard& s : shards_) {
@@ -418,41 +660,41 @@ size_t Engine::snapshot_bytes(int kv_len, int df_kv_len) const {
         }
     }
     if (dflash_ && df_kv_len > 0) {
-        const size_t df_cells = static_cast<size_t>(std::min(df_kv_len, dflash_->ring_cap()));
-        total += dflash_->kv_caches().size() * 2 * df_cells * dflash_->kv_cell_bytes();
+        const size_t df_cells  = static_cast<size_t>(std::min(df_kv_len, dflash_->ring_cap()));
+        const size_t df_elems  = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
+        const size_t df_slice  = fp8 ? (df_elems + (df_elems / kKvBlock) * sizeof(__half))
+                                     : (df_cells * dflash_->kv_cell_bytes());
+        total += dflash_->kv_caches().size() * 2 * df_slice;
     }
     return total;
 }
 
 void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     CUDA_CHECK(cudaSetDevice(s.device));
-    struct Pending {
-        uint8_t* dst;
-        size_t   pin_off;
-        size_t   len;
-    };
-    std::vector<Pending> pend[2];
-    pend[0].reserve(32);
-    pend[1].reserve(32);
-    bool   ev_armed[2] = {false, false};
-    int    slot        = 0;
-    size_t pin_pos     = 0;
+    CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+
+    std::vector<CopyOp> pend[kDmaSlots];
+    size_t              pend_bytes[kDmaSlots] = {};
+    bool                ev_armed[kDmaSlots]   = {};
+    for (int b = 0; b < kDmaSlots; ++b) pend[b].reserve(64);
+    int    slot    = 0;
+    size_t pin_pos = 0;
 
     auto drain = [&](int b) {
         if (!ev_armed[b]) return;
         CUDA_CHECK(cudaEventSynchronize(s.dma_ev[b]));
-        for (const Pending& p : pend[b]) {
-            std::memcpy(p.dst, dma_pin_[b] + p.pin_off, p.len);
-        }
+        parallel_memcpy(pend[b], pend_bytes[b]);
         pend[b].clear();
-        ev_armed[b] = false;
+        pend_bytes[b] = 0;
+        ev_armed[b]   = false;
     };
     auto flush_slot = [&]() {
         if (pin_pos == 0) return;
-        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.stream));
+        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
         ev_armed[slot] = true;
-        slot ^= 1;
-        pin_pos = 0;
+        slot           = (slot + 1) & (kDmaSlots - 1);
+        pin_pos        = 0;
         drain(slot);
     };
 
@@ -461,23 +703,54 @@ void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices) {
         while (off < sl.len) {
             const size_t take = std::min(dma_chunk_bytes_ - pin_pos, sl.len - off);
             CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot] + pin_pos, static_cast<const uint8_t*>(sl.dev) + off, take,
-                                       cudaMemcpyDeviceToHost, s.stream));
-            pend[slot].push_back({sl.host + off, pin_pos, take});
+                                       cudaMemcpyDeviceToHost, s.dma_stream));
+            pend[slot].push_back({sl.host + off, dma_pin_[slot] + pin_pos, take});
+            pend_bytes[slot] += take;
             pin_pos += take;
             off += take;
             if (pin_pos == dma_chunk_bytes_) flush_slot();
         }
     }
     flush_slot();
-    drain(0);
-    drain(1);
+    for (int b = 0; b < kDmaSlots; ++b) drain((slot + b) & (kDmaSlots - 1));
 }
 
 void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     CUDA_CHECK(cudaSetDevice(s.device));
-    bool   busy[2] = {false, false};
-    int    slot    = 0;
-    size_t pin_pos = 0;
+    CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+
+    struct DevCopy {
+        uint8_t* dst;
+        size_t   pin_off;
+        size_t   len;
+    };
+    std::vector<CopyOp>  host_ops;
+    std::vector<DevCopy> dev_ops;
+    host_ops.reserve(64);
+    dev_ops.reserve(64);
+
+    bool   busy[kDmaSlots] = {};
+    int    slot            = 0;
+    size_t pin_pos         = 0;
+    size_t host_bytes      = 0;
+
+    auto flush_slot = [&]() {
+        if (pin_pos == 0) return;
+        parallel_memcpy(host_ops, host_bytes);
+        for (const DevCopy& dc : dev_ops) {
+            CUDA_CHECK(cudaMemcpyAsync(dc.dst, dma_pin_[slot] + dc.pin_off, dc.len, cudaMemcpyHostToDevice,
+                                       s.dma_stream));
+        }
+        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        busy[slot] = true;
+        host_ops.clear();
+        dev_ops.clear();
+        host_bytes = 0;
+        pin_pos    = 0;
+        slot       = (slot + 1) & (kDmaSlots - 1);
+    };
+
     for (const DmaSlice& sl : slices) {
         size_t off = 0;
         while (off < sl.len) {
@@ -486,19 +759,170 @@ void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices) {
                 busy[slot] = false;
             }
             const size_t take = std::min(dma_chunk_bytes_ - pin_pos, sl.len - off);
-            std::memcpy(dma_pin_[slot] + pin_pos, sl.host + off, take);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(sl.dev) + off, dma_pin_[slot] + pin_pos, take,
-                                       cudaMemcpyHostToDevice, s.stream));
+            host_ops.push_back({dma_pin_[slot] + pin_pos, sl.host + off, take});
+            dev_ops.push_back({static_cast<uint8_t*>(sl.dev) + off, pin_pos, take});
+            host_bytes += take;
             pin_pos += take;
             off += take;
-            if (pin_pos == dma_chunk_bytes_) {
-                CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.stream));
-                busy[slot] = true;
-                slot ^= 1;
-                pin_pos = 0;
-            }
+            if (pin_pos == dma_chunk_bytes_) flush_slot();
         }
     }
+    flush_slot();
+    CUDA_CHECK(cudaEventRecord(s.dma_ev[0], s.dma_stream));
+    CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[0], 0));
+    CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+}
+
+void Engine::dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices) {
+    CUDA_CHECK(cudaSetDevice(s.device));
+    constexpr size_t kBlkBytes = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
+
+    std::vector<CopyOp> pend[kDmaSlots];
+    size_t              pend_bytes[kDmaSlots] = {};
+    bool                ev_armed[kDmaSlots]   = {};
+    for (int b = 0; b < kDmaSlots; ++b) pend[b].reserve(128);
+    int    slot    = 0;
+    size_t pin_pos = 0;
+
+    auto drain = [&](int b) {
+        if (!ev_armed[b]) return;
+        CUDA_CHECK(cudaEventSynchronize(s.dma_ev[b]));
+        parallel_memcpy(pend[b], pend_bytes[b]);
+        pend[b].clear();
+        pend_bytes[b] = 0;
+        ev_armed[b]   = false;
+    };
+    auto flush_slot = [&]() {
+        if (pin_pos == 0) return;
+        uint8_t* dev_buf = shard_stage_slot(s, slot);
+        CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+        // Single coalesced 16 MiB PCIe Gen4 D2H burst for all slices packed into this slot!
+        CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot], dev_buf, pin_pos, cudaMemcpyDeviceToHost, s.dma_stream));
+        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        ev_armed[slot] = true;
+        slot           = (slot + 1) & (kDmaSlots - 1);
+        pin_pos        = 0;
+        drain(slot);
+    };
+
+    for (const Fp8DmaSlice& sl : slices) {
+        size_t blk_off = 0;
+        while (blk_off < sl.n_blocks) {
+            pin_pos = (pin_pos + 15) & ~size_t(15);
+            if (pin_pos + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
+            const size_t avail   = dma_chunk_bytes_ - pin_pos;
+            size_t       max_blk = (avail / kBlkBytes) & ~size_t(7);
+            if (max_blk == 0) max_blk = avail / kBlkBytes;
+            const size_t take_blk = std::min(max_blk, sl.n_blocks - blk_off);
+            const size_t q_b      = take_blk * kKvBlock;
+            const size_t d_b      = take_blk * sizeof(__half);
+            uint8_t*     dev_buf  = shard_stage_slot(s, slot);
+            auto*        dev_q    = reinterpret_cast<int8_t*>(dev_buf + pin_pos);
+            auto*        dev_d    = reinterpret_cast<__half*>(dev_buf + pin_pos + q_b);
+
+            const unsigned grid = static_cast<unsigned>((take_blk + 7) / 8);
+            kv_fp8_compress_kernel<<<grid, 256, 0, s.stream>>>(sl.dev + blk_off * kKvBlock, dev_q, dev_d, take_blk);
+            CUDA_CHECK(cudaGetLastError());
+
+            pend[slot].push_back({sl.host_q + blk_off * kKvBlock, dma_pin_[slot] + pin_pos, q_b});
+            pend[slot].push_back({sl.host_d + blk_off * sizeof(__half), dma_pin_[slot] + pin_pos + q_b, d_b});
+            pend_bytes[slot] += q_b + d_b;
+            pin_pos += q_b + d_b;
+            blk_off += take_blk;
+            if (pin_pos + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
+        }
+    }
+    flush_slot();
+    for (int b = 0; b < kDmaSlots; ++b) drain((slot + b) & (kDmaSlots - 1));
+}
+
+void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices) {
+    CUDA_CHECK(cudaSetDevice(s.device));
+    CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+    constexpr size_t kBlkBytes = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
+
+    struct DecompOp {
+        __half* dst;
+        size_t  pin_off;
+        size_t  n_blocks;
+    };
+    std::vector<CopyOp>   host_ops;
+    std::vector<DecompOp> decomp_ops;
+    host_ops.reserve(128);
+    decomp_ops.reserve(64);
+
+    bool   busy_h2d[kDmaSlots]    = {};
+    bool   busy_decomp[kDmaSlots] = {};
+    int    slot                   = 0;
+    size_t pin_pos                = 0;
+    size_t host_bytes             = 0;
+
+    auto flush_slot = [&]() {
+        if (pin_pos == 0) return;
+        parallel_memcpy(host_ops, host_bytes);
+        uint8_t* dev_buf = shard_stage_slot(s, slot);
+        // Overlap PCIe Copy Engine (s.dma_stream) with SM Decompress Engine (s.stream)!
+        CUDA_CHECK(cudaMemcpyAsync(dev_buf, dma_pin_[slot], pin_pos, cudaMemcpyHostToDevice, s.dma_stream));
+        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        busy_h2d[slot] = true;
+
+        CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[slot], 0));
+        for (const DecompOp& op : decomp_ops) {
+            const auto*    src_q = reinterpret_cast<const int8_t*>(dev_buf + op.pin_off);
+            const auto*    src_d = reinterpret_cast<const __half*>(dev_buf + op.pin_off + op.n_blocks * kKvBlock);
+            const unsigned grid  = static_cast<unsigned>((op.n_blocks * 8 + 255) / 256);
+            kv_fp8_decompress_kernel<<<grid, 256, 0, s.stream>>>(src_q, src_d, op.dst, op.n_blocks);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+        busy_decomp[slot] = true;
+
+        host_ops.clear();
+        decomp_ops.clear();
+        host_bytes = 0;
+        pin_pos    = 0;
+        slot       = (slot + 1) & (kDmaSlots - 1);
+    };
+
+    for (const Fp8DmaSlice& sl : slices) {
+        size_t blk_off = 0;
+        while (blk_off < sl.n_blocks) {
+            size_t aligned_pos = (pin_pos + 15) & ~size_t(15);
+            if (pin_pos > 0 && aligned_pos + 8 * kBlkBytes > dma_chunk_bytes_) {
+                flush_slot();
+                aligned_pos = 0;
+            }
+            if (pin_pos == 0) {
+                if (busy_h2d[slot]) {
+                    CUDA_CHECK(cudaEventSynchronize(s.dma_ev[slot]));
+                    busy_h2d[slot] = false;
+                }
+                if (busy_decomp[slot]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+                    busy_decomp[slot] = false;
+                }
+            }
+            pin_pos            = aligned_pos;
+            const size_t avail = dma_chunk_bytes_ - pin_pos;
+            size_t       max_b = (avail / kBlkBytes) & ~size_t(7);
+            if (max_b == 0) max_b = avail / kBlkBytes;
+            const size_t take_blk = std::min(max_b, sl.n_blocks - blk_off);
+            const size_t q_b      = take_blk * kKvBlock;
+            const size_t d_b      = take_blk * sizeof(__half);
+
+            host_ops.push_back({dma_pin_[slot] + pin_pos, sl.host_q + blk_off * kKvBlock, q_b});
+            host_ops.push_back({dma_pin_[slot] + pin_pos + q_b, sl.host_d + blk_off * sizeof(__half), d_b});
+            decomp_ops.push_back({sl.dev + blk_off * kKvBlock, pin_pos, take_blk});
+            host_bytes += q_b + d_b;
+            pin_pos += q_b + d_b;
+            blk_off += take_blk;
+            if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
+        }
+    }
+    flush_slot();
+    CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
     CUDA_CHECK(cudaStreamSynchronize(s.stream));
 }
 
@@ -521,8 +945,9 @@ void Engine::evict_ram_cache_to(uint64_t target_bytes, uint64_t protect_id1, uin
 
 void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
     if (ram_cache_cap_bytes_ == 0 || kv_len_ < 64) return;
-    const int    df_len = dflash_ ? dflash_->kv_len() : 0;
-    const size_t need   = snapshot_bytes(kv_len_, df_len);
+    const int    df_len  = dflash_ ? dflash_->kv_len() : 0;
+    const bool   use_fp8 = ram_cache_fp8_ && !kv_q8_;
+    const size_t need    = snapshot_bytes(kv_len_, df_len, use_fp8);
     if (need > ram_cache_cap_bytes_) return;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -583,117 +1008,253 @@ void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
     dst->last_used = ++ram_lru_clock_;
     dst->kv_len    = kv_len_;
     dst->df_kv_len = df_len;
+    dst->fp8       = use_fp8;
     dst->tokens.assign(cached_tokens_.begin(), cached_tokens_.begin() + kv_len_);
     dst->spans.clear();
     for (const ImageSpan& sp : cached_spans_) {
         if (sp.start + sp.count <= kv_len_) dst->spans.push_back(sp);
     }
 
-    const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
-                                    : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
-    const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
-    const size_t n_swa     = static_cast<size_t>(std::min(kv_len_, swa_ring_));
-    size_t       off       = 0;
+    const size_t n_swa = static_cast<size_t>(std::min(kv_len_, swa_ring_));
+    size_t       off   = 0;
 
-    for (Shard& s : shards_) {
-        std::vector<DmaSlice> slices;
-        slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
-        for (const KvCache& kv : s.kv) {
-            const size_t cells = (kv.ring_cap == 0) ? static_cast<size_t>(kv_len_) : n_swa;
-            const size_t vb    = cells * row_val_b;
-            slices.push_back({kv.k, dst->data.data() + off, vb});
-            off += vb;
-            slices.push_back({kv.v, dst->data.data() + off, vb});
-            off += vb;
+    if (use_fp8) {
+        const size_t row_elems = static_cast<size_t>(c_.kv_dim());
+        const size_t row_blks  = row_elems / kKvBlock;
+        for (Shard& s : shards_) {
+            std::vector<Fp8DmaSlice> slices;
+            slices.reserve(s.kv.size() * 2 + 16);
+            for (const KvCache& kv : s.kv) {
+                const size_t cells = (kv.ring_cap == 0) ? static_cast<size_t>(kv_len_) : n_swa;
+                const size_t blks  = cells * row_blks;
+                const size_t qb    = blks * kKvBlock;
+                const size_t db    = blks * sizeof(__half);
+                slices.push_back({static_cast<__half*>(kv.k), dst->data.data() + off, dst->data.data() + off + qb, blks});
+                off += qb + db;
+                slices.push_back({static_cast<__half*>(kv.v), dst->data.data() + off, dst->data.data() + off + qb, blks});
+                off += qb + db;
+            }
+            if (&s == &shards_.back() && dflash_ && df_len > 0) {
+                const size_t df_cells = static_cast<size_t>(std::min(df_len, dflash_->ring_cap()));
+                const size_t df_elems = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
+                const size_t df_blks  = df_elems / kKvBlock;
+                const size_t qb       = df_blks * kKvBlock;
+                const size_t db       = df_blks * sizeof(__half);
+                for (const KvCache& dkv : dflash_->kv_caches()) {
+                    slices.push_back({static_cast<__half*>(dkv.k), dst->data.data() + off, dst->data.data() + off + qb, df_blks});
+                    off += qb + db;
+                    slices.push_back({static_cast<__half*>(dkv.v), dst->data.data() + off, dst->data.data() + off + qb, df_blks});
+                    off += qb + db;
+                }
+            }
+            dma_d2h_fp8_slices(s, slices);
+        }
+    } else {
+        const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
+                                        : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
+        const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
+        auto push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, void* dev, uint8_t* host, size_t len) {
+            if (len == 0) return;
+            if (out.size() > arena_start &&
+                static_cast<uint8_t*>(out.back().dev) + out.back().len == static_cast<uint8_t*>(dev) &&
+                out.back().host + out.back().len == host) {
+                out.back().len += len;
+            } else {
+                out.push_back({dev, host, len});
+            }
+        };
+        for (Shard& s : shards_) {
+            std::vector<DmaSlice> slices;
+            slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
+            // Coalesce contiguous SWA rings strictly within each single SWA cudaMalloc arena!
+            const size_t swa_v_start = slices.size();
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap == 0) continue;
+                const size_t vb = n_swa * row_val_b;
+                push_arena(slices, swa_v_start, kv.k, dst->data.data() + off, vb);
+                off += vb;
+                push_arena(slices, swa_v_start, kv.v, dst->data.data() + off, vb);
+                off += vb;
+            }
             if (kv_q8_) {
-                const size_t sb = cells * row_scl_b;
-                slices.push_back({kv.ks, dst->data.data() + off, sb});
-                off += sb;
-                slices.push_back({kv.vs, dst->data.data() + off, sb});
-                off += sb;
+                const size_t swa_s_start = slices.size();
+                for (const KvCache& kv : s.kv) {
+                    if (kv.ring_cap == 0) continue;
+                    const size_t sb = n_swa * row_scl_b;
+                    push_arena(slices, swa_s_start, kv.ks, dst->data.data() + off, sb);
+                    off += sb;
+                    push_arena(slices, swa_s_start, kv.vs, dst->data.data() + off, sb);
+                    off += sb;
+                }
             }
-        }
-        if (&s == &shards_.back() && dflash_ && df_len > 0) {
-            const size_t df_cells = static_cast<size_t>(std::min(df_len, dflash_->ring_cap()));
-            const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
-            for (const KvCache& dkv : dflash_->kv_caches()) {
-                slices.push_back({dkv.k, dst->data.data() + off, df_b});
-                off += df_b;
-                slices.push_back({dkv.v, dst->data.data() + off, df_b});
-                off += df_b;
+            // Global layers each live in their own cudaMalloc allocation (never merge across distinct cudaMallocs!)
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap != 0) continue;
+                const size_t vb = static_cast<size_t>(kv_len_) * row_val_b;
+                if (vb > 0) slices.push_back({kv.k, dst->data.data() + off, vb});
+                off += vb;
+                if (vb > 0) slices.push_back({kv.v, dst->data.data() + off, vb});
+                off += vb;
+                if (kv_q8_) {
+                    const size_t sb = static_cast<size_t>(kv_len_) * row_scl_b;
+                    if (sb > 0) slices.push_back({kv.ks, dst->data.data() + off, sb});
+                    off += sb;
+                    if (sb > 0) slices.push_back({kv.vs, dst->data.data() + off, sb});
+                    off += sb;
+                }
             }
+            // Coalesce contiguous DFlash-2 SWA rings strictly within DFlash-2's single kv_pool arena!
+            if (&s == &shards_.back() && dflash_ && df_len > 0) {
+                const size_t df_start = slices.size();
+                const size_t df_cells = static_cast<size_t>(std::min(df_len, dflash_->ring_cap()));
+                const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
+                for (const KvCache& dkv : dflash_->kv_caches()) {
+                    push_arena(slices, df_start, dkv.k, dst->data.data() + off, df_b);
+                    off += df_b;
+                    push_arena(slices, df_start, dkv.v, dst->data.data() + off, df_b);
+                    off += df_b;
+                }
+            }
+            dma_d2h_slices(s, slices);
         }
-        dma_d2h_slices(s, slices);
     }
     CUDA_CHECK(cudaSetDevice(shards_.back().device));
     ++ram_cache_saves_;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[kv-ram] saved snap#%llu (%d tok, %.1f MiB in %.1f ms = %.1f GB/s | pool: %zu sessions, %.2f/%.2f GiB)\n",
-                 static_cast<unsigned long long>(dst->id), kv_len_, need / (1024.0 * 1024.0), ms,
+                 "[kv-ram%s] saved snap#%llu (%d tok, %.1f MiB in %.1f ms = %.1f GB/s | pool: %zu sessions, %.2f/%.2f GiB)\n",
+                 use_fp8 ? "-fp8" : "", static_cast<unsigned long long>(dst->id), kv_len_, need / (1024.0 * 1024.0), ms,
                  ms > 0.0 ? (need / 1e9) / (ms / 1e3) : 0.0, ram_cache_.size(), ram_cache_used_bytes_ / kGiB,
                  ram_cache_cap_bytes_ / kGiB);
 }
 
 void Engine::restore_ram_snapshot(const KvSnapshot& snap, int restore_len) {
-    const auto   t0        = std::chrono::steady_clock::now();
-    const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
-                                    : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
-    const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
-    const size_t n_swa     = static_cast<size_t>(std::min(snap.kv_len, swa_ring_));
-    size_t       off       = 0;
-    size_t       copied    = 0;
+    const auto   t0     = std::chrono::steady_clock::now();
+    const size_t n_swa  = static_cast<size_t>(std::min(snap.kv_len, swa_ring_));
+    size_t       off    = 0;
+    size_t       copied = 0;
 
-    for (Shard& s : shards_) {
-        std::vector<DmaSlice> slices;
-        slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
-        for (const KvCache& kv : s.kv) {
-            if (kv.ring_cap == 0) {
+    if (snap.fp8) {
+        const size_t row_blks = static_cast<size_t>(c_.kv_dim()) / kKvBlock;
+        for (Shard& s : shards_) {
+            std::vector<Fp8DmaSlice> slices;
+            slices.reserve(s.kv.size() * 2 + 16);
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap == 0) {
+                    const size_t full_blks = static_cast<size_t>(snap.kv_len) * row_blks;
+                    const size_t use_blks  = static_cast<size_t>(restore_len) * row_blks;
+                    const size_t full_qb   = full_blks * kKvBlock;
+                    const size_t full_db   = full_blks * sizeof(__half);
+                    uint8_t*     base_k    = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(kv.k), base_k, base_k + full_qb, use_blks});
+                    off += full_qb + full_db;
+                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(kv.v), base_v, base_v + full_qb, use_blks});
+                    off += full_qb + full_db;
+                    copied += 2 * use_blks * (kKvBlock + sizeof(__half));
+                } else {
+                    const size_t blks   = n_swa * row_blks;
+                    const size_t qb     = blks * kKvBlock;
+                    const size_t db     = blks * sizeof(__half);
+                    uint8_t*     base_k = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(kv.k), base_k, base_k + qb, blks});
+                    off += qb + db;
+                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(kv.v), base_v, base_v + qb, blks});
+                    off += qb + db;
+                    copied += 2 * (qb + db);
+                }
+            }
+            if (&s == &shards_.back() && dflash_ && snap.df_kv_len > 0) {
+                const size_t df_cells = static_cast<size_t>(std::min(snap.df_kv_len, dflash_->ring_cap()));
+                const size_t df_elems = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
+                const size_t df_blks  = df_elems / kKvBlock;
+                const size_t qb       = df_blks * kKvBlock;
+                const size_t db       = df_blks * sizeof(__half);
+                for (const KvCache& dkv : dflash_->kv_caches()) {
+                    uint8_t* base_k = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(dkv.k), base_k, base_k + qb, df_blks});
+                    off += qb + db;
+                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
+                    slices.push_back({static_cast<__half*>(dkv.v), base_v, base_v + qb, df_blks});
+                    off += qb + db;
+                    copied += 2 * (qb + db);
+                }
+            }
+            dma_h2d_fp8_slices(s, slices);
+        }
+    } else {
+        const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
+                                        : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
+        const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
+        auto push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, void* dev, uint8_t* host, size_t len) {
+            if (len == 0) return;
+            if (out.size() > arena_start &&
+                static_cast<uint8_t*>(out.back().dev) + out.back().len == static_cast<uint8_t*>(dev) &&
+                out.back().host + out.back().len == host) {
+                out.back().len += len;
+            } else {
+                out.push_back({dev, host, len});
+            }
+        };
+        for (Shard& s : shards_) {
+            std::vector<DmaSlice> slices;
+            slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
+            const size_t swa_v_start = slices.size();
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap == 0) continue;
+                const size_t vb = n_swa * row_val_b;
+                push_arena(slices, swa_v_start, kv.k, const_cast<uint8_t*>(snap.data.data() + off), vb);
+                off += vb;
+                push_arena(slices, swa_v_start, kv.v, const_cast<uint8_t*>(snap.data.data() + off), vb);
+                off += vb;
+                copied += 2 * vb;
+            }
+            if (kv_q8_) {
+                const size_t swa_s_start = slices.size();
+                for (const KvCache& kv : s.kv) {
+                    if (kv.ring_cap == 0) continue;
+                    const size_t sb = n_swa * row_scl_b;
+                    push_arena(slices, swa_s_start, kv.ks, const_cast<uint8_t*>(snap.data.data() + off), sb);
+                    off += sb;
+                    push_arena(slices, swa_s_start, kv.vs, const_cast<uint8_t*>(snap.data.data() + off), sb);
+                    off += sb;
+                    copied += 2 * sb;
+                }
+            }
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap != 0) continue;
                 const size_t full_vb = static_cast<size_t>(snap.kv_len) * row_val_b;
                 const size_t use_vb  = static_cast<size_t>(restore_len) * row_val_b;
-                slices.push_back({kv.k, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
+                if (use_vb > 0) slices.push_back({kv.k, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
                 off += full_vb;
-                slices.push_back({kv.v, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
+                if (use_vb > 0) slices.push_back({kv.v, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
                 off += full_vb;
                 copied += 2 * use_vb;
                 if (kv_q8_) {
                     const size_t full_sb = static_cast<size_t>(snap.kv_len) * row_scl_b;
                     const size_t use_sb  = static_cast<size_t>(restore_len) * row_scl_b;
-                    slices.push_back({kv.ks, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
+                    if (use_sb > 0) slices.push_back({kv.ks, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
                     off += full_sb;
-                    slices.push_back({kv.vs, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
+                    if (use_sb > 0) slices.push_back({kv.vs, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
                     off += full_sb;
                     copied += 2 * use_sb;
                 }
-            } else {
-                const size_t vb = n_swa * row_val_b;
-                slices.push_back({kv.k, const_cast<uint8_t*>(snap.data.data() + off), vb});
-                off += vb;
-                slices.push_back({kv.v, const_cast<uint8_t*>(snap.data.data() + off), vb});
-                off += vb;
-                copied += 2 * vb;
-                if (kv_q8_) {
-                    const size_t sb = n_swa * row_scl_b;
-                    slices.push_back({kv.ks, const_cast<uint8_t*>(snap.data.data() + off), sb});
-                    off += sb;
-                    slices.push_back({kv.vs, const_cast<uint8_t*>(snap.data.data() + off), sb});
-                    off += sb;
-                    copied += 2 * sb;
+            }
+            if (&s == &shards_.back() && dflash_ && snap.df_kv_len > 0) {
+                const size_t df_start = slices.size();
+                const size_t df_cells = static_cast<size_t>(std::min(snap.df_kv_len, dflash_->ring_cap()));
+                const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
+                for (const KvCache& dkv : dflash_->kv_caches()) {
+                    push_arena(slices, df_start, dkv.k, const_cast<uint8_t*>(snap.data.data() + off), df_b);
+                    off += df_b;
+                    push_arena(slices, df_start, dkv.v, const_cast<uint8_t*>(snap.data.data() + off), df_b);
+                    off += df_b;
+                    copied += 2 * df_b;
                 }
             }
+            dma_h2d_slices(s, slices);
         }
-        if (&s == &shards_.back() && dflash_ && snap.df_kv_len > 0) {
-            const size_t df_cells = static_cast<size_t>(std::min(snap.df_kv_len, dflash_->ring_cap()));
-            const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
-            for (const KvCache& dkv : dflash_->kv_caches()) {
-                slices.push_back({dkv.k, const_cast<uint8_t*>(snap.data.data() + off), df_b});
-                off += df_b;
-                slices.push_back({dkv.v, const_cast<uint8_t*>(snap.data.data() + off), df_b});
-                off += df_b;
-                copied += 2 * df_b;
-            }
-        }
-        dma_h2d_slices(s, slices);
     }
     CUDA_CHECK(cudaSetDevice(shards_.back().device));
 
@@ -714,12 +1275,13 @@ void Engine::restore_ram_snapshot(const KvSnapshot& snap, int restore_len) {
     ++ram_cache_hits_;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[kv-ram] restored snap#%llu (%d/%d tok, %.1f MiB in %.1f ms = %.1f GB/s)\n",
-                 static_cast<unsigned long long>(snap.id), restore_len, snap.kv_len, copied / (1024.0 * 1024.0), ms,
-                 ms > 0.0 ? (copied / 1e9) / (ms / 1e3) : 0.0);
+                 "[kv-ram%s] restored snap#%llu (%d/%d tok, %.1f MiB in %.1f ms = %.1f GB/s)\n",
+                 snap.fp8 ? "-fp8" : "", static_cast<unsigned long long>(snap.id), restore_len, snap.kv_len,
+                 copied / (1024.0 * 1024.0), ms, ms > 0.0 ? (copied / 1e9) / (ms / 1e3) : 0.0);
 }
 
-void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, int host_pos, float* tap_feats) {
+void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, int host_pos, float* tap_feats,
+                       bool pre_norm_ready, const DeviceTensor* next_pre_norm, bool next_need_f32, int next_tap_slot) {
     const LayerWeights& L      = weights_->layers[il];
     const KvCache&      kv     = s.kv[il - s.first];
     const bool          use_r  = c_.use_rope[il] != 0;
@@ -730,20 +1292,22 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
     const int           NHK    = static_cast<int>(c_.n_head_kv);
     const int           HD     = static_cast<int>(c_.head_dim);
     const int           FF     = static_cast<int>(c_.n_ff);
-    const std::string   sfx    = strfmt("-%u", il);
+    const std::string   sfx    = dump ? strfmt("-%u", il) : std::string();
 
-    // DFlash-2 target feature tap: capture layer input residual b.h BEFORE attn_norm (muse-glimmer.cpp:82)
-    if (tap_feats != nullptr && il < 64 && tap_slot_[il] >= 0) {
-        copy_tap_kernel<<<dim3((E + 255) / 256, T), 256, 0, s.stream>>>(b.h, tap_feats, T, E, n_tap_layers_,
-                                                                        static_cast<int>(tap_slot_[il]));
-        CUDA_CHECK(cudaGetLastError());
+    if (!pre_norm_ready) {
+        // DFlash-2 target feature tap: capture layer input residual b.h BEFORE attn_norm (muse-glimmer.cpp:82)
+        if (tap_feats != nullptr && il < 64 && tap_slot_[il] >= 0) {
+            copy_tap_kernel<<<dim3((E + 255) / 256, T), 256, 0, s.stream>>>(b.h, tap_feats, T, E, n_tap_layers_,
+                                                                            static_cast<int>(tap_slot_[il]));
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        // 1. Pre-attention RMSNorm + q8 quantize (skip unused FP32 b.xn write when Q/K/V/Gate are quantized and !dump)
+        const bool need_xn_f32 = dump != nullptr || L.attn_q.type == GGML_TYPE_F32 || L.attn_q.type == GGML_TYPE_BF16;
+        rms_norm(b.h, reinterpret_cast<const float*>(L.attn_norm.data), need_xn_f32 ? b.xn : nullptr, T, E,
+                 c_.rms_norm_eps, s.stream, b.xn_q8.q, b.xn_q8.ds);
+        if (dump && dump->wants("attn_norm" + sfx)) dump->add("attn_norm" + sfx, b.xn, {E}, s.stream, T);
     }
-
-    // 1. Pre-attention RMSNorm + q8 quantize (skip unused FP32 b.xn write when Q/K/V/Gate are quantized and !dump)
-    const bool need_xn_f32 = dump != nullptr || L.attn_q.type == GGML_TYPE_F32 || L.attn_q.type == GGML_TYPE_BF16;
-    rms_norm(b.h, reinterpret_cast<const float*>(L.attn_norm.data), need_xn_f32 ? b.xn : nullptr, T, E, c_.rms_norm_eps,
-             s.stream, b.xn_q8.q, b.xn_q8.ds);
-    if (dump && dump->wants("attn_norm" + sfx)) dump->add("attn_norm" + sfx, b.xn, {E}, s.stream, T);
 
     // 2. Q, K, V, and Attention Output Gate projections from pre-attn normed state
     const Act x_act{b.xn, b.xn_q8, nullptr};
@@ -768,21 +1332,26 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         s.gemm->run(L.attn_gate, x_act, T, b.gate);
     }
 
-    // 3. Per-head QK-Norm + optional NORM RoPE + KV Cache Store
-    q_norm_rope(b.q, reinterpret_cast<const float*>(L.attn_q_norm.data), T, NH, HD, s.d_pos, use_r, c_.rope_theta,
-                c_.rms_norm_eps, s.stream);
-    const bool want_k = dump && dump->wants("Kcur_rope" + sfx);
-    kv_norm_rope_store(b.k, b.v, reinterpret_cast<const float*>(L.attn_k_norm.data), kv, T, NHK, HD, s.d_pos, use_r,
-                       c_.rope_theta, c_.rms_norm_eps, s.stream, want_k ? b.k : nullptr);
-    if (dump && dump->wants("Qcur_rope" + sfx)) dump->add("Qcur_rope" + sfx, b.q, {NH, HD}, s.stream, T);
-    if (want_k) dump->add("Kcur_rope" + sfx, b.k, {NHK, HD}, s.stream, T);
+    // 3. Fused single-launch QK-Norm + optional NORM RoPE + KV Cache Store
+    if (!dump) {
+        qkv_norm_rope_store(b.q, b.k, b.v, reinterpret_cast<const float*>(L.attn_q_norm.data),
+                            reinterpret_cast<const float*>(L.attn_k_norm.data), kv, T, NH, NHK, HD, s.d_pos, use_r,
+                            c_.rope_theta, c_.rms_norm_eps, s.stream);
+    } else {
+        q_norm_rope(b.q, reinterpret_cast<const float*>(L.attn_q_norm.data), T, NH, HD, s.d_pos, use_r, c_.rope_theta,
+                    c_.rms_norm_eps, s.stream);
+        const bool want_k = dump->wants("Kcur_rope" + sfx);
+        kv_norm_rope_store(b.k, b.v, reinterpret_cast<const float*>(L.attn_k_norm.data), kv, T, NHK, HD, s.d_pos, use_r,
+                           c_.rope_theta, c_.rms_norm_eps, s.stream, want_k ? b.k : nullptr);
+        if (dump->wants("Qcur_rope" + sfx)) dump->add("Qcur_rope" + sfx, b.q, {NH, HD}, s.stream, T);
+        if (want_k) dump->add("Kcur_rope" + sfx, b.k, {NHK, HD}, s.stream, T);
+    }
 
     // 4. SDPA + Attention Output Gate + q8 quantize
     if (T == 1 && !dump) {
         attention_decode(b.q, b.gate, kv, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc, s.attn_scratch,
                          b.attn_out, b.attn_q8.q, b.attn_q8.ds, s.stream);
     } else if (T > 1 && !dump && host_pos == -2) {
-        // Graph-capturable dynamic Split-KV FA2 + fused sigmoid(gate) + q8 quantize (DFlash-2 verify!)
         const bool need_ao_f32 = L.attn_output.type == GGML_TYPE_F32 || L.attn_output.type == GGML_TYPE_BF16;
         attention_prefill_gated_graph(b.q, b.gate, kv, T, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc,
                                       s.attn_scratch, need_ao_f32 ? b.attn_out : nullptr, b.attn_q8.q, b.attn_q8.ds,
@@ -800,16 +1369,19 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         if (dump && dump->wants("attn_gated" + sfx)) dump->add("attn_gated" + sfx, b.attn_out, {QD}, s.stream, T);
     }
 
-    // 5 & 6. Output projection + Post-Attention RMSNorm (1e-8) + Residual Add + Pre-FFN RMSNorm (1e-5) + q8
-    s.gemm->run(L.attn_output, Act{b.attn_out, b.attn_q8, nullptr}, T, b.proj_out);
-    if (dump && dump->wants("attn_o_proj" + sfx)) dump->add("attn_o_proj" + sfx, b.proj_out, {E}, s.stream, T);
-
+    // 5 & 6. Output projection + fused Split-K reduce + Post-Attention RMSNorm (1e-8) + Residual Add + Pre-FFN RMSNorm (1e-5) + q8
     if (!dump) {
-        const bool need_fxn_f32 = L.ffn_gate.type == GGML_TYPE_F32 || L.ffn_gate.type == GGML_TYPE_BF16;
-        post_norm_add_pre_norm_q8(b.proj_out, reinterpret_cast<const float*>(L.attn_post_norm.data), b.h,
+        const float* ao_src      = nullptr;
+        size_t       ao_stride   = 0;
+        const int    ao_sk       = s.gemm->run_splitk(L.attn_output, Act{b.attn_out, b.attn_q8, nullptr}, T, b.proj_out,
+                                                      &ao_src, &ao_stride);
+        const bool   need_fxn_f32 = L.ffn_gate.type == GGML_TYPE_F32 || L.ffn_gate.type == GGML_TYPE_BF16;
+        post_norm_add_pre_norm_q8(ao_src, reinterpret_cast<const float*>(L.attn_post_norm.data), b.h,
                                   reinterpret_cast<const float*>(L.ffn_norm.data), need_fxn_f32 ? b.xn : nullptr, T, E,
-                                  c_.post_norm_eps, c_.rms_norm_eps, b.xn_q8.q, b.xn_q8.ds, s.stream);
+                                  c_.post_norm_eps, c_.rms_norm_eps, b.xn_q8.q, b.xn_q8.ds, s.stream, ao_sk, ao_stride);
     } else {
+        s.gemm->run(L.attn_output, Act{b.attn_out, b.attn_q8, nullptr}, T, b.proj_out);
+        if (dump->wants("attn_o_proj" + sfx)) dump->add("attn_o_proj" + sfx, b.proj_out, {E}, s.stream, T);
         post_norm_add(b.proj_out, reinterpret_cast<const float*>(L.attn_post_norm.data), b.h, T, E, c_.post_norm_eps,
                       s.stream);
         if (dump->wants("ffn_inp" + sfx)) dump->add("ffn_inp" + sfx, b.h, {E}, s.stream, T);
@@ -821,11 +1393,11 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
     // 7. Dense SwiGLU FFN
     if (T == 1 && !dump && L.ffn_gate.type == L.ffn_up.type &&
         (L.ffn_gate.type == GGML_TYPE_Q6_K || L.ffn_gate.type == GGML_TYPE_Q8_0 || L.ffn_gate.type == GGML_TYPE_Q4_K)) {
-        matvec_gate_up_swiglu_q8(L.ffn_gate, L.ffn_up, b.xn_q8, b.ffn_q8, s.stream);
-    } else if (T > kMaxMatvecT && T <= 16 && !dump && L.ffn_gate.type == GGML_TYPE_Q4_K &&
-               L.ffn_up.type == GGML_TYPE_Q4_K && (L.ffn_gate.rows() % 64 == 0) &&
+        matvec_gate_up_swiglu_q8(L.ffn_gate, L.ffn_up, b.xn_q8, b.ffn_q8, s.stream, b.ffn_mid);
+    } else if (T > kMaxMatvecT && T <= 32 && !dump && L.ffn_gate.type == GGML_TYPE_Q4_K &&
+               L.ffn_up.type == GGML_TYPE_Q4_K && (L.ffn_gate.rows() % 32 == 0) &&
                L.ffn_down.type != GGML_TYPE_F32 && L.ffn_down.type != GGML_TYPE_BF16) {
-        matmul_gate_up_swiglu_q4k_t16(L.ffn_gate, L.ffn_up, b.xn_q8, T, b.ffn_q8, s.stream);
+        matmul_gate_up_swiglu_q4k(L.ffn_gate, L.ffn_up, b.xn_q8, T, b.ffn_q8, s.stream);
     } else {
         s.gemm->run(L.ffn_gate, x_act, T, b.ffn_gate);
         s.gemm->run(L.ffn_up, x_act, T, b.ffn_up);
@@ -833,32 +1405,85 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         swiglu_mul(b.ffn_gate, b.ffn_up, need_mid_f32 ? b.ffn_mid : nullptr, T * FF, b.ffn_q8.q, b.ffn_q8.ds,
                    s.stream);
     }
-    s.gemm->run(L.ffn_down, Act{b.ffn_mid, b.ffn_q8, nullptr}, T, b.proj_out);
-    if (dump && dump->wants("ffn_out" + sfx)) dump->add("ffn_out" + sfx, b.proj_out, {E}, s.stream, T);
 
-    // 8. Post-FFN RMSNorm (eps = 1e-8!) + Residual Add
-    post_norm_add(b.proj_out, reinterpret_cast<const float*>(L.ffn_post_norm.data), b.h, T, E, c_.post_norm_eps,
-                  s.stream);
-    if (dump && dump->wants("l_out" + sfx)) dump->add("l_out" + sfx, b.h, {E}, s.stream, T);
-}
-
-void Engine::run_shard_layers(Shard& s, Buffers& b, int T, Dumper* dump, int host_pos, float* tap_feats) {
-    for (uint32_t il = s.first; il < s.last; ++il) {
-        run_layer(s, il, b, T, dump, host_pos, tap_feats);
+    // 8. FFN Down + fused Split-K reduce + Post-FFN RMSNorm (1e-8) + Residual Add (+ cross-layer Tap + Next Pre-Norm!)
+    if (!dump) {
+        const float* fd_src    = nullptr;
+        size_t       fd_stride = 0;
+        const int    fd_sk     = s.gemm->run_splitk(L.ffn_down, Act{b.ffn_mid, b.ffn_q8, nullptr}, T, b.proj_out,
+                                                    &fd_src, &fd_stride);
+        if (next_pre_norm != nullptr) {
+            post_norm_add_pre_norm_q8(fd_src, reinterpret_cast<const float*>(L.ffn_post_norm.data), b.h,
+                                      reinterpret_cast<const float*>(next_pre_norm->data),
+                                      next_need_f32 ? b.xn : nullptr, T, E, c_.post_norm_eps, c_.rms_norm_eps,
+                                      b.xn_q8.q, b.xn_q8.ds, s.stream, fd_sk, fd_stride, tap_feats, n_tap_layers_,
+                                      next_tap_slot);
+        } else {
+            post_norm_add(fd_src, reinterpret_cast<const float*>(L.ffn_post_norm.data), b.h, T, E, c_.post_norm_eps,
+                          s.stream, nullptr, fd_sk, fd_stride);
+        }
+    } else {
+        s.gemm->run(L.ffn_down, Act{b.ffn_mid, b.ffn_q8, nullptr}, T, b.proj_out);
+        if (dump->wants("ffn_out" + sfx)) dump->add("ffn_out" + sfx, b.proj_out, {E}, s.stream, T);
+        post_norm_add(b.proj_out, reinterpret_cast<const float*>(L.ffn_post_norm.data), b.h, T, E, c_.post_norm_eps,
+                      s.stream);
+        if (dump->wants("l_out" + sfx)) dump->add("l_out" + sfx, b.h, {E}, s.stream, T);
     }
 }
 
-void Engine::run_head(Shard& main, Buffers& b, int T, bool all_tokens, Dumper* dump) {
+void Engine::run_shard_layers(Shard& s, Buffers& b, int T, Dumper* dump, int host_pos, float* tap_feats,
+                              const DeviceTensor* final_pre_norm, bool final_need_f32) {
+    if (dump != nullptr) {
+        for (uint32_t il = s.first; il < s.last; ++il) {
+            run_layer(s, il, b, T, dump, host_pos, tap_feats);
+        }
+        return;
+    }
+    if (s.first >= s.last) {
+        if (final_pre_norm != nullptr) {
+            rms_norm(b.h, reinterpret_cast<const float*>(final_pre_norm->data), final_need_f32 ? b.xn : nullptr, T,
+                     static_cast<int>(c_.n_embd), c_.rms_norm_eps, s.stream, b.xn_q8.q, b.xn_q8.ds);
+        }
+        return;
+    }
+    for (uint32_t il = s.first; il < s.last; ++il) {
+        const bool          has_next = (il + 1 < s.last);
+        const DeviceTensor* np       = nullptr;
+        bool                nf32     = false;
+        int                 ntap     = -1;
+        if (has_next) {
+            const LayerWeights& Lnext = weights_->layers[il + 1];
+            np                        = &Lnext.attn_norm;
+            nf32 = (Lnext.attn_q.type == GGML_TYPE_F32 || Lnext.attn_q.type == GGML_TYPE_BF16);
+            ntap = (tap_feats != nullptr && (il + 1) < 64) ? static_cast<int>(tap_slot_[il + 1]) : -1;
+        } else if (final_pre_norm != nullptr) {
+            np   = final_pre_norm;
+            nf32 = final_need_f32;
+        }
+        run_layer(s, il, b, T, nullptr, host_pos, tap_feats, /*pre_norm_ready=*/(il > s.first), np, nf32, ntap);
+    }
+}
+
+void Engine::run_head(Shard& main, Buffers& b, int T, bool all_tokens, Dumper* dump, bool pre_norm_ready) {
     const int E = static_cast<int>(c_.n_embd);
     const int V = static_cast<int>(c_.n_vocab);
     if (!all_tokens) {
-        // Only compute final norm & logits for the last token of the chunk
-        const float* last_h = b.h + static_cast<size_t>(T - 1) * E;
-        rms_norm(last_h, reinterpret_cast<const float*>(weights_->output_norm.data), b.xn, 1, E, c_.rms_norm_eps,
-                 main.stream, b.xn_q8.q, b.xn_q8.ds);
-        if (dump && dump->wants("result_norm")) dump->add("result_norm", b.xn, {E}, main.stream, 1);
-        main.gemm->run(weights_->output, Act{b.xn, b.xn_q8, nullptr}, 1, logits_);
-        logit_scale_softcap(logits_, V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        if (!pre_norm_ready) {
+            // Only compute final norm & logits for the last token of the chunk
+            const float* last_h   = b.h + static_cast<size_t>(T - 1) * E;
+            const bool   need_f32 = dump != nullptr || weights_->output.type == GGML_TYPE_F32 ||
+                                  weights_->output.type == GGML_TYPE_BF16;
+            rms_norm(last_h, reinterpret_cast<const float*>(weights_->output_norm.data), need_f32 ? b.xn : nullptr, 1,
+                     E, c_.rms_norm_eps, main.stream, b.xn_q8.q, b.xn_q8.ds);
+            if (dump && dump->wants("result_norm")) dump->add("result_norm", b.xn, {E}, main.stream, 1);
+        }
+        if (!dump && (weights_->output.type == GGML_TYPE_Q4_K || weights_->output.type == GGML_TYPE_Q6_K ||
+                      weights_->output.type == GGML_TYPE_Q8_0)) {
+            matvec_head_t1(weights_->output, b.xn_q8, logits_, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        } else {
+            main.gemm->run(weights_->output, Act{b.xn, b.xn_q8, nullptr}, 1, logits_);
+            logit_scale_softcap(logits_, V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        }
         if (dump && dump->wants("result_output")) dump->add("result_output", logits_, {V}, main.stream, 1);
     } else {
         // Compute logits for every token in chunk one-by-one into logits_ (used only for parity verification)
@@ -880,10 +1505,12 @@ void Engine::ensure_graphs() {
         if (g_main_greedy_) return;
         Shard& main = shards_[0];
         CUDA_CHECK(cudaSetDevice(main.device));
+        const bool out_f32 =
+            weights_->output.type == GGML_TYPE_F32 || weights_->output.type == GGML_TYPE_BF16;
         auto body = [&]() {
             embed_tokens_norm_gpu(tok_embd_, d_seq_, main.d_pos, 1, c_.rms_norm_eps, main.step.h, main.stream);
-            run_shard_layers(main, main.step, 1, nullptr);
-            run_head(main, main.step, 1, false, nullptr);
+            run_shard_layers(main, main.step, 1, nullptr, -1, nullptr, &weights_->output_norm, out_f32);
+            run_head(main, main.step, 1, false, nullptr, /*pre_norm_ready=*/true);
         };
         g_main_greedy_ = capture_graph(main.stream, [&]() {
             body();
@@ -915,10 +1542,12 @@ void Engine::ensure_graphs() {
     });
 
     CUDA_CHECK(cudaSetDevice(main.device));
+    const bool out_f32 =
+        weights_->output.type == GGML_TYPE_F32 || weights_->output.type == GGML_TYPE_BF16;
     auto main_body = [&]() {
         handoff_copy(main.step.h, d_xfer_, c_.n_embd, nullptr, nullptr, 0, main.stream);
-        run_shard_layers(main, main.step, 1, nullptr);
-        run_head(main, main.step, 1, false, nullptr);
+        run_shard_layers(main, main.step, 1, nullptr, -1, nullptr, &weights_->output_norm, out_f32);
+        run_head(main, main.step, 1, false, nullptr, /*pre_norm_ready=*/true);
     };
     g_main_greedy_ = capture_graph(main.stream, [&]() {
         main_body();
@@ -1312,9 +1941,10 @@ void Engine::ensure_dflash_graph(bool greedy) {
     Shard&    main    = shards_[0];
     const int n_draft = dflash_n_draft_;
     const int B       = n_draft + 1;
-    const int E       = static_cast<int>(c_.n_embd);
     const int V       = static_cast<int>(c_.n_vocab);
     CUDA_CHECK(cudaSetDevice(main.device));
+    const bool out_f32 =
+        weights_->output.type == GGML_TYPE_F32 || weights_->output.type == GGML_TYPE_BF16;
     slot = capture_graph(main.stream, [&]() {
         dflash_->draft_block_dev(d_df_params_, main.d_pos, n_draft, tok_embd_, weights_->output, !greedy, d_draft_ids_,
                                  d_q_ids_, d_q_probs_, main.stream);
@@ -1322,14 +1952,15 @@ void Engine::ensure_dflash_graph(bool greedy) {
         CUDA_CHECK(cudaGetLastError());
         Buffers& b = main.batch;
         embed_tokens_norm_gpu(tok_embd_, d_seq_, main.d_pos, B, c_.rms_norm_eps, b.h, main.stream);
-        run_shard_layers(main, b, B, nullptr, /*host_pos=*/-2, d_target_feats_);
-        rms_norm(b.h, reinterpret_cast<const float*>(weights_->output_norm.data), b.xn, B, E, c_.rms_norm_eps,
-                 main.stream, b.xn_q8.q, b.xn_q8.ds);
+        run_shard_layers(main, b, B, nullptr, /*host_pos=*/-2, d_target_feats_, &weights_->output_norm, out_f32);
         main.gemm->run(weights_->output, Act{b.xn, b.xn_q8, nullptr}, B, logits_blk_);
-        logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        if (c_.logit_scale != 1.0f || c_.final_logit_softcapping > 0.0f) {
+            logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        }
         sample_verify_dflash(logits_blk_, V, B, d_sample_, greedy, main.d_pos, d_seq_, d_draft_ids_, d_q_ids_,
                              d_q_probs_, dflash_->config().selector_top_k, d_verify_out_, d_accepted_,
                              sample_scratch_blk_, main.stream);
+        dflash_->inject_dev(d_target_feats_, main.d_pos, B, main.stream, d_accepted_);
         CUDA_CHECK(cudaMemcpyAsync(h_draft_ids_, d_draft_ids_, B * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                    main.stream));
         CUDA_CHECK(cudaMemcpyAsync(h_verify_out_, d_verify_out_, B * sizeof(int32_t), cudaMemcpyDeviceToHost,
@@ -1362,7 +1993,7 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
     CUDA_CHECK(cudaSetDevice(main.device));
 
     const uint64_t         df_seed = params.seed ^ (static_cast<uint64_t>(old_pos) * 0x9E3779B97F4A7C15ull);
-    const DFlashStepParams df_sp{anchor_token, params.temperature, df_seed};
+    const DFlashStepParams df_sp{anchor_token, params.temperature, df_seed, params.top_k, params.top_p, params.min_p};
     CUDA_CHECK(cudaMemcpyAsync(d_df_params_, &df_sp, sizeof(DFlashStepParams), cudaMemcpyHostToDevice, main.stream));
     if (!is_grdy) {
         CUDA_CHECK(cudaMemcpyAsync(d_sample_, &params, sizeof(SampleParams), cudaMemcpyHostToDevice, main.stream));
@@ -1391,10 +2022,12 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
         CUDA_CHECK(cudaGetLastError());
 
         // 3. Target batched verification pass for T = B tokens + feature tapping for [2, 14, 26, 38, 50]
+        const bool out_f32 =
+            weights_->output.type == GGML_TYPE_F32 || weights_->output.type == GGML_TYPE_BF16;
         if (shards_.size() == 1) {
             Buffers& b = main.batch;
             embed_tokens_norm_gpu(tok_embd_, d_seq_, main.d_pos, B, c_.rms_norm_eps, b.h, main.stream);
-            run_shard_layers(main, b, B, nullptr, /*host_pos=*/-2, d_target_feats_);
+            run_shard_layers(main, b, B, nullptr, /*host_pos=*/-2, d_target_feats_, &weights_->output_norm, out_f32);
         } else {
             Shard&   early = shards_[0];
             Buffers& be    = early.batch;
@@ -1414,16 +2047,16 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
                                        static_cast<size_t>(B) * n_tap_layers_ * E * sizeof(float),
                                        cudaMemcpyHostToDevice, main.stream));
             handoff_copy(bm.h, fwd_[0], static_cast<size_t>(B) * E, nullptr, nullptr, 0, main.stream);
-            run_shard_layers(main, bm, B, nullptr, /*host_pos=*/-2, d_target_feats_);
+            run_shard_layers(main, bm, B, nullptr, /*host_pos=*/-2, d_target_feats_, &weights_->output_norm, out_f32);
         }
         if (prof) cudaEventRecord(ev2, main.stream);
 
-        // 4. Batched LM head over all B tokens in ONE MMQ call
+        // 4. Batched LM head over all B tokens in ONE MMQ call (output_norm already fused into layer 51!)
         Buffers& bm = main.batch;
-        rms_norm(bm.h, reinterpret_cast<const float*>(weights_->output_norm.data), bm.xn, B, E, c_.rms_norm_eps,
-                 main.stream, bm.xn_q8.q, bm.xn_q8.ds);
         main.gemm->run(weights_->output, Act{bm.xn, bm.xn_q8, nullptr}, B, logits_blk_);
-        logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        if (c_.logit_scale != 1.0f || c_.final_logit_softcapping > 0.0f) {
+            logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
+        }
         if (prof) cudaEventRecord(ev3, main.stream);
 
         // 5. Verify all B positions in parallel on GPU (exact greedy or exact rejection sampling)
@@ -1468,26 +2101,48 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
         CUDA_CHECK(cudaMemcpyAsync(s.d_pos, &kv_len_, sizeof(int32_t), cudaMemcpyHostToDevice, s.stream));
     }
     CUDA_CHECK(cudaSetDevice(main.device));
-    dflash_->inject(d_target_feats_, old_pos, n_commit, main.stream);
+    if (use_graph) {
+        dflash_->set_kv_len(kv_len_);
+    } else {
+        dflash_->inject(d_target_feats_, old_pos, n_commit, main.stream);
+    }
     if (prof) {
         cudaEventRecord(ev5, main.stream);
         cudaEventSynchronize(ev5);
-        float t_all = 0, t_inject = 0;
+        float t_all = 0, t_inject = 0, t_dr = 0, t_tgt = 0, t_lm = 0, t_ver = 0;
         cudaEventElapsedTime(&t_all, ev0, ev4);
         cudaEventElapsedTime(&t_inject, ev4, ev5);
-        static double s_all = 0, s_in = 0;
+        if (!use_graph) {
+            cudaEventElapsedTime(&t_dr, ev0, ev1);
+            cudaEventElapsedTime(&t_tgt, ev1, ev2);
+            cudaEventElapsedTime(&t_lm, ev2, ev3);
+            cudaEventElapsedTime(&t_ver, ev3, ev4);
+        }
+        static double s_all = 0, s_in = 0, s_dr = 0, s_tgt = 0, s_lm = 0, s_ver = 0;
         static int    cnt = 0;
         if (cnt >= 2) { // skip step 0 warmup + step 1 graph capture
             s_all += t_all;
             s_in += t_inject;
+            s_dr += t_dr;
+            s_tgt += t_tgt;
+            s_lm += t_lm;
+            s_ver += t_ver;
         }
         ++cnt;
         if (cnt == 16) {
             const int n_avg = cnt - 2;
-            std::fprintf(stderr,
-                         "\n[dflash-prof avg %d steps (graph=%d)] draft+verify+lm+sample=%.2f ms | inject=%.2f ms | "
-                         "sum=%.2f ms\n",
-                         n_avg, use_graph ? 1 : 0, s_all / n_avg, s_in / n_avg, (s_all + s_in) / n_avg);
+            if (!use_graph) {
+                std::fprintf(stderr,
+                             "\n[dflash-prof avg %d steps (graph=0)] draft=%.2f | target52=%.2f | lm=%.2f | ver=%.2f "
+                             "(sub=%.2f) | inject=%.2f | sum=%.2f ms\n",
+                             n_avg, s_dr / n_avg, s_tgt / n_avg, s_lm / n_avg, s_ver / n_avg, s_all / n_avg,
+                             s_in / n_avg, (s_all + s_in) / n_avg);
+            } else {
+                std::fprintf(stderr,
+                             "\n[dflash-prof avg %d steps (graph=%d)] draft+verify+lm+sample=%.2f ms | inject=%.2f ms | "
+                             "sum=%.2f ms\n",
+                             n_avg, use_graph ? 1 : 0, s_all / n_avg, s_in / n_avg, (s_all + s_in) / n_avg);
+            }
         }
         cudaEventDestroy(ev0); cudaEventDestroy(ev4); cudaEventDestroy(ev5);
         if (ev1) cudaEventDestroy(ev1);

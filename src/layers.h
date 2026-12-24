@@ -9,7 +9,7 @@ namespace glimmer {
 
 constexpr int kKvBlock               = 32;
 constexpr int kMaxAttnSplits         = 512;
-constexpr int kMaxPrefillSplitTokens = 1024;
+constexpr int kMaxPrefillSplitTokens = 2048; // Covers single-wave prefill Split-KV + 64x16 DFlash verify splits (33.3 MiB)
 constexpr int kArgmaxParts           = 128;
 
 // Per-layer KV cache view (either global linear [max_ctx][kv_dim] or SWA ring [swa_ring][kv_dim]).
@@ -24,19 +24,19 @@ struct KvCache {
 
 size_t attention_scratch_floats(int n_head, int head_dim);
 
-// RMSNorm: y[g][e] = x[g][e] * rsqrt(mean(x^2) + eps) * (w ? w[e] : 1); optionally quantizes y to q8.
+// RMSNorm: y[g][e] = x[g][e] * rsqrt(mean(x^2) + eps) * (w ? w[e] : 1); optionally quantizes y to q8 and/or bf16.
 void rms_norm(const float* x, const float* w, float* y, int groups, int E, float eps, cudaStream_t stream,
-              int8_t* q = nullptr, float2* ds = nullptr);
+              int8_t* q = nullptr, float2* ds = nullptr, uint16_t* y_bf16 = nullptr);
 
-// Post-norm + residual add: y_post = rms_norm(x, post_w, post_eps); res[t][e] += y_post[t][e].
-// If dump_post != nullptr, also writes y_post to dump_post.
+// Post-norm + residual add (with optional fused deterministic Split-K sum over x[0..sk-1] at sk_stride).
 void post_norm_add(const float* x, const float* post_w, float* res, int T, int E, float post_eps, cudaStream_t stream,
-                   float* dump_post = nullptr);
+                   float* dump_post = nullptr, int sk = 1, size_t sk_stride = 0);
 
-// Fused post-norm + residual add + next pre-norm + q8 quantize (eliminates 1 launch & 1 residual read/write).
+// Fused Split-K sum + post-norm + residual add + optional DFlash-2 tap + next pre-norm + q8 quantize!
 void post_norm_add_pre_norm_q8(const float* x, const float* post_w, float* res, const float* pre_w, float* y_pre,
                                int T, int E, float post_eps, float pre_eps, int8_t* q, float2* ds,
-                               cudaStream_t stream);
+                               cudaStream_t stream, int sk = 1, size_t sk_stride = 0, float* tap_dst = nullptr,
+                               int tap_n_slots = 0, int tap_slot = -1);
 
 // Per-head Q RMSNorm (+ optional NORM RoPE on SWA layers). In-place on q [T][n_head][head_dim].
 void q_norm_rope(float* q, const float* q_norm_w, int T, int n_head, int head_dim, const int32_t* pos, bool use_rope,
@@ -47,6 +47,11 @@ void q_norm_rope(float* q, const float* q_norm_w, int T, int n_head, int head_di
 void kv_norm_rope_store(const float* k, const float* v, const float* k_norm_w, KvCache kv, int T, int n_head_kv,
                         int head_dim, const int32_t* pos, bool use_rope, float rope_theta, float eps,
                         cudaStream_t stream, float* k_out = nullptr);
+
+// Fused single-launch Q RMSNorm/RoPE + K RMSNorm/RoPE + KV store (eliminates 52 launches per forward pass!).
+void qkv_norm_rope_store(float* q, const float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
+                         KvCache kv, int T, int n_head, int n_head_kv, int head_dim, const int32_t* pos, bool use_rope,
+                         float rope_theta, float eps, cudaStream_t stream);
 
 // Decode attention (T = 1) at position *pos: split-KV FlashDecoding + fused output gate + optional q8 quantize.
 void attention_decode(const float* q, const float* gate, KvCache kv, int n_head, int n_head_kv, int head_dim,

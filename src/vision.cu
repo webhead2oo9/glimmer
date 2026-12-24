@@ -787,21 +787,41 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& mmproj_path, const Opt
     for (auto& th : workers) th.join();
     if (worker_err) std::rethrow_exception(worker_err);
 
-    CUDA_CHECK(cudaMalloc(&weight_arena_, total_bytes));
-    CUDA_CHECK(cudaMemcpy(weight_arena_, staging.data(), total_bytes, cudaMemcpyHostToDevice));
-    vram_bytes_ = total_bytes;
-
-    cudaStream_t st = nullptr;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    stream_ = st;
-
     cublasHandle_t h = nullptr;
-    CUBLAS_CHECK(cublasCreate(&h));
-    CUBLAS_CHECK(cublasSetStream(h, st));
-    constexpr size_t kCublasWs = 32ull << 20;
-    CUDA_CHECK(cudaMalloc(&cublas_ws_, kCublasWs));
-    CUBLAS_CHECK(cublasSetWorkspace(h, cublas_ws_, kCublasWs));
-    cublas_ = h;
+    try {
+        CUDA_CHECK(cudaMalloc(&weight_arena_, total_bytes));
+        CUDA_CHECK(cudaMemcpy(weight_arena_, staging.data(), total_bytes, cudaMemcpyHostToDevice));
+        vram_bytes_ = total_bytes;
+
+        cudaStream_t st = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        stream_ = st;
+
+        CUBLAS_CHECK(cublasCreate(&h));
+        cublas_ = h;
+        CUBLAS_CHECK(cublasSetStream(h, st));
+        constexpr size_t kCublasWs = 32ull << 20;
+        CUDA_CHECK(cudaMalloc(&cublas_ws_, kCublasWs));
+        CUBLAS_CHECK(cublasSetWorkspace(h, cublas_ws_, kCublasWs));
+    } catch (...) {
+        if (cublas_) {
+            cublasDestroy(static_cast<cublasHandle_t>(cublas_));
+            cublas_ = nullptr;
+        }
+        if (cublas_ws_) {
+            cudaFree(cublas_ws_);
+            cublas_ws_ = nullptr;
+        }
+        if (stream_) {
+            cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
+            stream_ = nullptr;
+        }
+        if (weight_arena_) {
+            cudaFree(weight_arena_);
+            weight_arena_ = nullptr;
+        }
+        throw;
+    }
 
     auto ptr = [&](size_t off) -> void* { return weight_arena_ + off; };
     d_patch_w_  = static_cast<float*>(ptr(off_patch_w));

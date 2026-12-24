@@ -451,12 +451,11 @@ void sample_rows(const float* logits, int n, int rows, const SampleParams* param
     launch_rows(logits, n, rows, params, pos, seq, nullptr, nullptr, 0, ids, scratch, stream);
 }
 
-void sample_verify_dflash(const float* logits, int n, int rows, const SampleParams* params, bool greedy,
+void sample_verify_dflash(float* logits, int n, int rows, const SampleParams* params, bool greedy,
                           const int32_t* pos, const int32_t* seq, const int32_t* draft_ids, const int32_t* q_ids,
                           const float* q_probs, int q_k, int32_t* out_ids, uint8_t* accepted, void* scratch,
                           cudaStream_t stream) {
-    auto*  sc   = static_cast<Scratch*>(scratch);
-    float* work = reinterpret_cast<float*>(sc + rows);
+    auto* sc = static_cast<Scratch*>(scratch);
     if (greedy) {
         max_partial_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(logits, n, sc);
         CUDA_CHECK(cudaGetLastError());
@@ -464,17 +463,16 @@ void sample_verify_dflash(const float* logits, int n, int rows, const SamplePara
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    CUDA_CHECK(cudaMemcpyAsync(work, logits, static_cast<size_t>(rows) * n * sizeof(float), cudaMemcpyDeviceToDevice,
-                               stream));
-    penalty_kernel<<<rows, kThreads, 0, stream>>>(work, n, params, seq, pos);
+    // Apply penalties in-place on scratch logits_blk_ (skips 25.9 MB D2D copy every stochastic step!).
+    penalty_kernel<<<rows, kThreads, 0, stream>>>(logits, n, params, seq, pos);
     CUDA_CHECK(cudaGetLastError());
-    max_partial_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(work, n, sc);
+    max_partial_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(logits, n, sc);
     CUDA_CHECK(cudaGetLastError());
-    collect_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(work, n, params, sc);
+    collect_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(logits, n, params, sc);
     CUDA_CHECK(cudaGetLastError());
     threshold_kernel<<<rows, kDraw, 0, stream>>>(params, sc);
     CUDA_CHECK(cudaGetLastError());
-    verify_reject_kernel<<<rows, kDraw, 0, stream>>>(work, n, rows, params, sc, pos, draft_ids, q_ids, q_probs, q_k,
+    verify_reject_kernel<<<rows, kDraw, 0, stream>>>(logits, n, rows, params, sc, pos, draft_ids, q_ids, q_probs, q_k,
                                                      out_ids, accepted);
     CUDA_CHECK(cudaGetLastError());
 }

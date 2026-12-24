@@ -52,10 +52,8 @@ struct Chunk<GGML_TYPE_Q4_K> {
         mn1              = dmin * static_cast<float>(mn2 >> 8);
     }
 
-    __device__ __forceinline__ float dot(const int8_t* __restrict__ xq, const float2* __restrict__ xds) const {
-        const int4* x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
-        const int4  x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
-
+    __device__ __forceinline__ float dot_preloaded(const int4& x0, const int4& x1, const int4& x2, const int4& x3,
+                                                   const float2& a, const float2& e) const {
         int lo = 0, hi = 0;
         lo = __dp4a(static_cast<int>(qa.x & 0x0F0F0F0Fu), x0.x, lo);
         lo = __dp4a(static_cast<int>(qa.y & 0x0F0F0F0Fu), x0.y, lo);
@@ -73,10 +71,92 @@ struct Chunk<GGML_TYPE_Q4_K> {
         hi = __dp4a(static_cast<int>((qb.y >> 4) & 0x0F0F0F0Fu), x3.y, hi);
         hi = __dp4a(static_cast<int>((qb.z >> 4) & 0x0F0F0F0Fu), x3.z, hi);
         hi = __dp4a(static_cast<int>((qb.w >> 4) & 0x0F0F0F0Fu), x3.w, hi);
-
-        const float2 a = xds[b * 8 + 2 * j];
-        const float2 e = xds[b * 8 + 2 * j + 1];
         return (sc0 * a.x * static_cast<float>(lo) + sc1 * e.x * static_cast<float>(hi)) - (mn0 * a.y + mn1 * e.y);
+    }
+
+    __device__ __forceinline__ float dot(const int8_t* __restrict__ xq, const float2* __restrict__ xds) const {
+        const int4*  x4 = reinterpret_cast<const int4*>(xq + b * QK_K + 64 * j);
+        const float2 a  = xds[b * 8 + 2 * j];
+        const float2 e  = xds[b * 8 + 2 * j + 1];
+        return dot_preloaded(x4[0], x4[1], x4[2], x4[3], a, e);
+    }
+
+    // Fast 32-lane cooperative tail for trailing 2 superblocks (512 values = 8 chunks, e.g. K = 6656 -> chunks 96..103):
+    // All 32 lanes stay 100% active, each loading 1 uint2 (8 qs bytes = 16 weights) and doing 4 dp4a instead of 24 idle lanes!
+    static __device__ __forceinline__ float dot_tail512_lane(const uint8_t* __restrict__ row,
+                                                             const uint16_t* __restrict__ d_row,
+                                                             const int8_t* __restrict__ xq,
+                                                             const float2* __restrict__ xds, int base_sb, int lane) {
+        const int      sb    = base_sb + (lane >> 4); // 0 or 1 -> 2 superblocks across 32 lanes
+        const int      sub16 = lane & 15;             // 0..15 within superblock
+        const int      j     = sub16 >> 2;            // 0..3 (64-value sub-chunk pair)
+        const int      part  = sub16 & 3;             // 0..3 (8-byte slice within 32-byte qs sub-chunk)
+        const uint8_t* blk   = row + static_cast<size_t>(sb) * 128;
+        const uint4    hdr   = reinterpret_cast<const uint4*>(d_row)[sb];
+        const uint2    q2    = *reinterpret_cast<const uint2*>(blk + 32 * j + 8 * part);
+
+        const uint32_t A = hdr.y, B = hdr.z, C = hdr.w;
+        uint32_t       sc2, mn2;
+        if (j < 2) {
+            sc2 = (A >> (16 * j)) & 0x3F3Fu;
+            mn2 = (B >> (16 * j)) & 0x3F3Fu;
+        } else {
+            const int s = 16 * (j - 2);
+            sc2         = ((C >> s) & 0x0F0Fu) | (((A >> s) & 0xC0C0u) >> 2);
+            mn2         = ((C >> (s + 4)) & 0x0F0Fu) | (((B >> s) & 0xC0C0u) >> 2);
+        }
+        const float d    = half_bits_to_f32(static_cast<uint16_t>(hdr.x));
+        const float dmin = half_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+        const float sc0  = d * static_cast<float>(sc2 & 0xFF);
+        const float sc1  = d * static_cast<float>(sc2 >> 8);
+
+        const int2   xl = *reinterpret_cast<const int2*>(xq + sb * QK_K + 64 * j + 8 * part);
+        const int2   xh = *reinterpret_cast<const int2*>(xq + sb * QK_K + 64 * j + 32 + 8 * part);
+        const float2 a  = xds[sb * 8 + 2 * j];
+        const float2 e  = xds[sb * 8 + 2 * j + 1];
+
+        int lo = 0, hi = 0;
+        lo = __dp4a(static_cast<int>(q2.x & 0x0F0F0F0Fu), xl.x, lo);
+        lo = __dp4a(static_cast<int>(q2.y & 0x0F0F0F0Fu), xl.y, lo);
+        hi = __dp4a(static_cast<int>((q2.x >> 4) & 0x0F0F0F0Fu), xh.x, hi);
+        hi = __dp4a(static_cast<int>((q2.y >> 4) & 0x0F0F0F0Fu), xh.y, hi);
+
+        float res = sc0 * a.x * static_cast<float>(lo) + sc1 * e.x * static_cast<float>(hi);
+        if (part == 0) {
+            const float mn0 = dmin * static_cast<float>(mn2 & 0xFF);
+            const float mn1 = dmin * static_cast<float>(mn2 >> 8);
+            res -= (mn0 * a.y + mn1 * e.y);
+        }
+        return res;
+    }
+
+    // Branchless single-lane step for Tile512 (32 lanes = 2 superblocks = 512 weights, 1 contiguous 256B uint2 load/row):
+    // Pre-scales dmin by -0.25f so all 4 `part` lanes (0..3) accumulate without branch divergence!
+    static __device__ __forceinline__ float dot_tile512_preloaded(const uint2& q2, const uint4& hdr, int j,
+                                                                  const int2& xl, const int2& xh, const float2& da,
+                                                                  const float2& de, float acc) {
+        uint32_t sc2, mn2;
+        if (j < 2) {
+            sc2 = (hdr.y >> (16 * j)) & 0x3F3Fu;
+            mn2 = (hdr.z >> (16 * j)) & 0x3F3Fu;
+        } else {
+            const int s = 16 * (j - 2);
+            sc2         = ((hdr.w >> s) & 0x0F0Fu) | (((hdr.y >> s) & 0xC0C0u) >> 2);
+            mn2         = ((hdr.w >> (s + 4)) & 0x0F0Fu) | (((hdr.z >> s) & 0xC0C0u) >> 2);
+        }
+        int lo = 0, hi = 0;
+        lo = __dp4a(static_cast<int>(q2.x & 0x0F0F0F0Fu), xl.x, lo);
+        lo = __dp4a(static_cast<int>(q2.y & 0x0F0F0F0Fu), xl.y, lo);
+        hi = __dp4a(static_cast<int>((q2.x >> 4) & 0x0F0F0F0Fu), xh.x, hi);
+        hi = __dp4a(static_cast<int>((q2.y >> 4) & 0x0F0F0F0Fu), xh.y, hi);
+
+        const float d      = half_bits_to_f32(static_cast<uint16_t>(hdr.x));
+        const float ndmin4 = -0.25f * half_bits_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+        const int   sc0    = static_cast<int>(sc2 & 0xFFu);
+        const int   sc1    = static_cast<int>(sc2 >> 8);
+        const float dot_d  = da.x * static_cast<float>(sc0 * lo) + de.x * static_cast<float>(sc1 * hi);
+        const float dot_m  = static_cast<float>(mn2 & 0xFFu) * da.y + static_cast<float>(mn2 >> 8) * de.y;
+        return fmaf(d, dot_d, fmaf(ndmin4, dot_m, acc));
     }
 };
 

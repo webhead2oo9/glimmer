@@ -26,19 +26,28 @@ constexpr int kMaxMatvecT = 8;
 void matvec(const DeviceTensor& W, const Act& x, float* y, cudaStream_t stream, int T = 1, int64_t x_stride = 0);
 void matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cudaStream_t stream);
 
-// Fused Q + K + V (+ optional Gate) projection for Q4_K weights (1 kernel launch instead of 3-4).
+// Fused Q + K + V (+ optional Gate) projection for Q4_K weights (1 kernel launch instead of 2-4).
 void matvec_qkvg_q4k_t1(const DeviceTensor& Wq, const DeviceTensor& Wk, const DeviceTensor& Wv, const DeviceTensor& Wg,
                         const ActQ8& x, float* yq, float* yk, float* yv, float* yg, cudaStream_t stream);
 void matmul_qkvg_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const DeviceTensor& Wv, const DeviceTensor& Wg,
                      const ActQ8& x, int T, float* yq, float* yk, float* yv, float* yg, cudaStream_t stream);
 void matmul_qkv_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const DeviceTensor& Wv, const ActQ8& x, int T,
                     float* yq, float* yk, float* yv, cudaStream_t stream);
+void matmul_kv_q4k(const DeviceTensor& Wk, const DeviceTensor& Wv, const ActQ8& x, int T, float* yk, float* yv,
+                   cudaStream_t stream);
 
-// Fused SwiGLU FFN: out_q8 = q8(silu(W_gate @ x) * (W_up @ x)) in a single kernel launch (T = 1 or Q4_K T <= 16).
+// Fused T=1 head GEMV + scale + optional tanh softcapping in one pass.
+void matvec_head_t1(const DeviceTensor& W, const ActQ8& x, float* y, float scale, float softcap, cudaStream_t stream);
+
+// Fused SwiGLU FFN: out_q8 = q8(silu(W_gate @ x) * (W_up @ x)) in a single kernel launch (T = 1 or Q4_K T > 8).
 void matvec_gate_up_swiglu_q8(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, ActQ8 out_q8,
-                              cudaStream_t stream);
-void matmul_gate_up_swiglu_q4k_t16(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
-                                   ActQ8 out_q8, cudaStream_t stream);
+                              cudaStream_t stream, float* y_mid = nullptr);
+void matmul_gate_up_swiglu_q4k(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
+                               ActQ8 out_q8, cudaStream_t stream);
+inline void matmul_gate_up_swiglu_q4k_t16(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
+                                          ActQ8 out_q8, cudaStream_t stream) {
+    matmul_gate_up_swiglu_q4k(W_gate, W_up, x, T, out_q8, stream);
+}
 
 class Gemm {
 public:
@@ -48,6 +57,11 @@ public:
     Gemm& operator=(const Gemm&) = delete;
 
     void run(const DeviceTensor& W, const Act& x, int T, float* y);
+
+    // Runs quantized matmul without launching splitk_reduce_kernel when Split-K is chosen:
+    // returns sk >= 1, sets *out_src to either y (when sk == 1) or internal split_ buffer (when sk > 1),
+    // and sets *out_stride = T * W.rows() so the downstream norm/residual kernel fuses the deterministic reduction!
+    int run_splitk(const DeviceTensor& W, const Act& x, int T, float* y, const float** out_src, size_t* out_stride);
 
 private:
     void*        handle_    = nullptr;

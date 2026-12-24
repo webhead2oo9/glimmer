@@ -10,13 +10,14 @@ Default bind: `http://0.0.0.0:4860` (localhost: `http://127.0.0.1:4860`).
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Readiness, loaded model alias, `ctx`, `kv` (`fp16` / `q8_0`), `dual_gpu`, `split_layer`, `dflash`, vision status (`vision`, `vision_device`, `vision_max_tokens`), and RAM KV pool telemetry (`ram_cache_gb`, `ram_cache_used_mb`, `ram_cache_sessions`, `ram_cache_hits`, `ram_cache_saves`) |
+| `GET` | `/health` | Readiness, `loaded`/`loading`/`lazy`/`idle_unload_sec`/`auto_switch_ctx`, active model alias, `ctx`, `kv` (`fp16` / `q8_0`), `dual_gpu`, `split_layer`, `dflash`, vision status (`vision`, `vision_device`, `vision_max_tokens`), and RAM KV pool telemetry (`ram_cache_gb`, `ram_cache_fp8`, `ram_cache_used_mb`, `ram_cache_sessions`, `ram_cache_hits`, `ram_cache_saves`) |
 | `GET` | `/v1/models` | Active model ID and `max_model_len` (`262144` or `524288`) |
 | `POST` | `/v1/chat/completions` | Chat completions (JSON or SSE `stream: true`), Muse chat template, reasoning separation, ATEM tool calling, automatic KV prefix caching, DFlash-2 acceleration |
 | `POST` | `/v1/completions` | Raw text completion (JSON or SSE `stream: true`) |
 | `POST` | `/tokenize` | Tokenize text (`content`, `parse_special`, `with_pieces`) using exact `inkling2` (`ignore_merges`) BPE |
 | `POST` | `/detokenize` | Decode `tokens` integer array to UTF-8 text |
 | `POST` | `/apply-template` | Render exact Muse chat prompt string without running inference |
+| `POST` | `/unload` | Unload active engine and vision encoder, releasing all GPU VRAM |
 
 ---
 
@@ -61,11 +62,12 @@ Muse-Glimmer emits multi-recipient assistant turns:
 ### Prefix Caching, Multi-Session DDR5 RAM KV Pool & DFlash-2
 
 - **Active GPU Prefix Cache**: Consecutive turns in the same conversation reuse matching KV prefixes across all 13 Global layers, all 39 Target SWA layers, and all 5 DFlash-2 SWA-2048 layers (exact appends and shallow rollbacks up to `2,048` tokens). During long prefills (`> 2,048` tokens), DFlash-2 only injects the trailing `<= 2,048` tokens, adding zero overhead to 200K prefill.
-- **Multi-Session DDR5 RAM KV Pool (`--ram-cache-gb`, default `16.0` in `serve` mode, `0` to disable)**:
-  - Whenever an unrelated chat or another subagent arrives while the GPU holds a live session, `glimmer` automatically snapshots the outgoing GPU KV cache (13 Global layers sized strictly to `kv_len` + 39 Target SWA-4096 rings + 5 DFlash-2 SWA-4096 rings) into host DDR5 RAM via double-buffered 32 MiB pinned PCIe DMA (`~19 GB/s` warm save, `~20 GB/s` restore).
+- **Multi-Session DDR5 RAM KV Pool (`--ram-cache-gb`, default `16.0` in `serve` mode, `0` to disable; optional `--cache-ram-fp8`)**:
+  - Whenever an unrelated chat or another subagent arrives while the GPU holds a live session, `glimmer` automatically snapshots the outgoing GPU KV cache (13 Global layers sized strictly to `kv_len` + 39 Target SWA-4096 rings + 5 DFlash-2 SWA-4096 rings) into host DDR5 RAM via a 4-slot (`4 × 16 MiB = 64 MiB`) pinned PCIe DMA ring + persistent 4-thread DDR5 `memcpy` pool (`27.1 ms` restore @ 24K, `72.8 ms` @ 98K, `165.1 ms` @ 248K Lossless FP16).
+  - Pass **`--cache-ram-fp8`** (or `--ram-cache-fp8`) to compress DDR5 snapshots `1.88×` smaller using per-32-element symmetric 8-bit + FP16 scale while keeping **100% lossless FP16 KV in VRAM** (`0` extra persistent VRAM), cutting restore latency to **`18.0 ms` @ 24K**, **`45.4 ms` @ 98K**, and **`95.8 ms` @ 248K** and doubling `--ram-cache-gb 16` capacity to **8 full 256K sessions**.
   - When a previously seen subagent/chat resumes, `glimmer` locates the longest valid prefix across GPU + all RAM snapshots, saves the outgoing session, restores the incoming session in milliseconds, and evaluates only the newly appended tokens (`usage.prompt_tokens_details.cached_tokens`).
-  - **Dynamic Capacity & In-Place Reuse**: Zero host RAM is allocated at startup. Under lossless FP16 KV, each snapshot uses `13 KiB/tok` (Global) + `236 MiB` (Target + DFlash-2 SWA rings when `kv_len >= 4096`) = **`~0.54 GiB` at 24K**, **`~1.48 GiB` at 98K**, and **`~3.48 GiB` at full 256K**. `--ram-cache-gb 16` therefore holds **4 full 256K FP16 sessions (`13.9 GiB`)** simultaneously, or **25–60+ shorter subagent sessions**, with automatic LRU eviction and in-place snapshot updates (preserving session count even when OpenAI clients omit prior `reasoning_content`).
-  - Inspect live pool utilization via `GET /health`: `ram_cache_gb`, `ram_cache_used_mb`, `ram_cache_sessions`, `ram_cache_hits`, `ram_cache_saves`.
+  - **Dynamic Capacity & In-Place Reuse**: Zero host RAM is allocated at startup. Under lossless FP16 KV, each snapshot uses `13 KiB/tok` (Global) + `236 MiB` (Target + DFlash-2 SWA rings when `kv_len >= 4096`) = **`~0.53 GiB` at 24K** (`~0.28 GiB` with `--cache-ram-fp8`), **`~1.42 GiB` at 98K** (`~0.76 GiB` FP8), and **`~3.32 GiB` at 248K** (`~1.76 GiB` FP8).
+  - Inspect live pool utilization via `GET /health`: `ram_cache_gb`, `ram_cache_fp8`, `ram_cache_used_mb`, `ram_cache_sessions`, `ram_cache_hits`, `ram_cache_saves`.
 
 ### Vision Input (`--mmproj`)
 
