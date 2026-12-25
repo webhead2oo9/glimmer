@@ -144,9 +144,11 @@ private:
     ActQ8                           inp_g_q8_;
     float*                          inj_k_       = nullptr; // [max_inject, kv_dim]
     float*                          inj_v_       = nullptr; // [max_inject, kv_dim]
+    float*                          inj_kv5_     = nullptr; // [10 * block_size * kv_dim] fused 5-layer K+V scratch
     int32_t*                        d_inj_pos_   = nullptr;
 
     // Draft scratch (up to block_size = 16 tokens)
+    float*                          attn_scratch_ = nullptr; // Split-KV Tensor-Core SWA attention scratch
     int32_t*                        d_blk_ids_   = nullptr; // [B]
     int32_t*                        d_blk_pos_   = nullptr; // [1]
     DFlashStepParams*               d_step_params_ = nullptr; // [1]

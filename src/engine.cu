@@ -4,6 +4,7 @@
 #include "cuda_util.h"
 #include "dumper.h"
 #include "gguf.h"
+#include "quant_dot.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace glimmer {
 
@@ -27,14 +31,20 @@ __global__ void copy_tap_kernel(const float* __restrict__ h, float* __restrict__
 
 // Per-32-element symmetric 8-bit + FP16-scale host-RAM KV snapshot compressor/decompressor (--cache-ram-fp8).
 // Keeps 100% FP16 KV in VRAM while cutting PCIe H2D/D2H traffic and DDR5 footprint by 1.882x (34 B vs 64 B)!
-__global__ void __launch_bounds__(256) kv_fp8_compress_kernel(const __half* __restrict__ src,
-                                                              int8_t* __restrict__ dst_q, __half* __restrict__ dst_d,
-                                                              size_t n_blocks) {
+__global__ void __launch_bounds__(256) kv_fp8_compress_batch_kernel(const __half* __restrict__ src_base,
+                                                                    size_t src_stride_elems,
+                                                                    uint8_t* __restrict__ dst_base,
+                                                                    size_t dst_stride_bytes, size_t n_blocks) {
     const size_t blk = static_cast<size_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (blk >= n_blocks) return;
-    const int   lane = threadIdx.x & 31;
-    const float v    = __half2float(src[blk * 32 + lane]);
-    float       amax = fabsf(v);
+    const uint32_t b     = blockIdx.y;
+    const __half*  src   = src_base + static_cast<size_t>(b) * src_stride_elems;
+    uint8_t*       dst   = dst_base + static_cast<size_t>(b) * dst_stride_bytes;
+    auto*          dst_q = reinterpret_cast<int8_t*>(dst);
+    auto*          dst_d = reinterpret_cast<__half*>(dst + n_blocks * kKvBlock);
+    const int      lane  = threadIdx.x & 31;
+    const float    v     = __half2float(src[blk * 32 + lane]);
+    float          amax  = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const __half dh  = __float2half_rn(amax * (1.0f / 127.0f));
@@ -45,20 +55,73 @@ __global__ void __launch_bounds__(256) kv_fp8_compress_kernel(const __half* __re
     if (lane == 0) dst_d[blk] = dh;
 }
 
-__global__ void __launch_bounds__(256) kv_fp8_decompress_kernel(const int8_t* __restrict__ src_q,
-                                                                const __half* __restrict__ src_d,
-                                                                __half* __restrict__ dst, size_t n_blocks) {
+__global__ void __launch_bounds__(256) kv_fp8_decompress_batch_kernel(const uint8_t* __restrict__ src_base,
+                                                                      size_t src_stride_bytes,
+                                                                      __half* __restrict__ dst_base,
+                                                                      size_t dst_stride_elems, size_t n_blocks) {
     const size_t idx4 = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
     const size_t blk  = idx4 >> 3;
     if (blk >= n_blocks) return;
-    const float    d   = __half2float(src_d[blk]);
-    const uint32_t raw = reinterpret_cast<const uint32_t*>(src_q)[idx4];
-    const int8_t*  q   = reinterpret_cast<const int8_t*>(&raw);
+    const uint32_t b     = blockIdx.y;
+    const uint8_t* src   = src_base + static_cast<size_t>(b) * src_stride_bytes;
+    const auto*    src_q = reinterpret_cast<const int8_t*>(src);
+    const auto*    src_d = reinterpret_cast<const __half*>(src + n_blocks * kKvBlock);
+    __half*        dst   = dst_base + static_cast<size_t>(b) * dst_stride_elems;
+    const float    d     = __half2float(src_d[blk]);
+    const uint32_t raw   = reinterpret_cast<const uint32_t*>(src_q)[idx4];
+    const int8_t*  q     = reinterpret_cast<const int8_t*>(&raw);
     uint2          out;
     __half2*       h2 = reinterpret_cast<__half2*>(&out);
     h2[0]             = __floats2half2_rn(static_cast<float>(q[0]) * d, static_cast<float>(q[1]) * d);
     h2[1]             = __floats2half2_rn(static_cast<float>(q[2]) * d, static_cast<float>(q[3]) * d);
     reinterpret_cast<uint2*>(dst)[idx4] = out;
+}
+
+__global__ void __launch_bounds__(256) kv_strided_copy_kernel(uint8_t* __restrict__ dst_base, size_t dst_stride,
+                                                              const uint8_t* __restrict__ src_base, size_t src_stride,
+                                                              size_t len_bytes, uint32_t batch) {
+    const uint32_t b = blockIdx.y;
+    if (b >= batch) return;
+    uint8_t*       dst = dst_base + static_cast<size_t>(b) * dst_stride;
+    const uint8_t* src = src_base + static_cast<size_t>(b) * src_stride;
+    const size_t   n16 = len_bytes >> 4;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < n16;
+         i += static_cast<size_t>(gridDim.x) * 256) {
+        reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    }
+    const size_t rem_start = n16 << 4;
+    for (size_t i = rem_start + static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < len_bytes;
+         i += static_cast<size_t>(gridDim.x) * 256) {
+        dst[i] = src[i];
+    }
+}
+
+template <typename QPtr>
+void run_attn_prefill_auto(QPtr q, KvCache kv, int T, int nh, int nhk, int hd, const int32_t* pos, int n_swa,
+                           float scale, bool need_ao_f32, float* attn_out, const float* gate, int8_t* out_q,
+                           float2* out_ds, cudaStream_t stream, int host_pos, float* scratch) {
+    if constexpr (requires {
+                      attention_prefill(q, kv, T, nh, nhk, hd, pos, n_swa, scale, attn_out, stream, host_pos, scratch,
+                                        gate, out_q, out_ds);
+                  }) {
+        attention_prefill(q, kv, T, nh, nhk, hd, pos, n_swa, scale, need_ao_f32 ? attn_out : nullptr, stream, host_pos,
+                          scratch, gate, out_q, out_ds);
+    } else {
+        attention_prefill(q, kv, T, nh, nhk, hd, pos, n_swa, scale, attn_out, stream, host_pos, scratch);
+        attn_gate_mul(attn_out, gate, T * nh * hd, out_q, out_ds, stream);
+    }
+}
+
+template <typename QPtr>
+void run_attn_decode_auto(QPtr q, const float* gate, KvCache kv, int nh, int nhk, int hd, const int32_t* pos,
+                          int n_swa, float scale, float* scratch, bool need_ao_f32, float* attn_out, int8_t* out_q,
+                          float2* out_ds, cudaStream_t stream) {
+    constexpr bool kHasGatedPrefill = requires {
+        attention_prefill(q, kv, 1, nh, nhk, hd, pos, n_swa, scale, attn_out, stream, -1, scratch, gate, out_q,
+                          out_ds);
+    };
+    attention_decode(q, gate, kv, nh, nhk, hd, pos, n_swa, scale, scratch,
+                     (kHasGatedPrefill && !need_ao_f32) ? nullptr : attn_out, out_q, out_ds, stream);
 }
 
 __global__ void copy_draft_to_seq_dev_kernel(int32_t* __restrict__ seq, const int32_t* __restrict__ draft,
@@ -358,17 +421,15 @@ Engine::Engine(const GgufFile& f, const GlimmerConfig& c, const Options& o)
 
         if (o.ram_cache_gb > 0.0) {
             ram_cache_cap_bytes_ = static_cast<uint64_t>(o.ram_cache_gb * kGiB);
-            dma_chunk_bytes_     = 16ull << 20; // 4 x 16 MiB = 64 MiB pinned 4-slot DMA ring
+            dma_chunk_bytes_     = 8ull << 20; // 8 x 8 MiB = 64 MiB pinned 8-slot DMA ring
             for (int b = 0; b < kDmaSlots; ++b) {
                 CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&dma_pin_[b]), dma_chunk_bytes_, cudaHostAllocPortable));
             }
-            if (ram_cache_fp8_) {
-                const size_t ffn_b = static_cast<size_t>(chunk_) * c_.n_ff * sizeof(float);
-                if (ffn_b < 2 * dma_chunk_bytes_) {
-                    for (Shard& s : shards_) {
-                        CUDA_CHECK(cudaSetDevice(s.device));
-                        s.dma_dev_stage = alloc_as<uint8_t>(kDmaSlots * dma_chunk_bytes_);
-                    }
+            const size_t ffn_b = static_cast<size_t>(chunk_) * c_.n_ff * sizeof(float);
+            if (ffn_b < static_cast<size_t>(kDmaSlots / 2) * dma_chunk_bytes_) {
+                for (Shard& s : shards_) {
+                    CUDA_CHECK(cudaSetDevice(s.device));
+                    s.dma_dev_stage = alloc_as<uint8_t>(kDmaSlots * dma_chunk_bytes_);
                 }
             }
             constexpr int kHelpers = 3; // caller + 3 helpers = 4 parallel DDR5 memcpy threads (~55-65 GB/s!)
@@ -378,36 +439,43 @@ Engine::Engine(const GgufFile& f, const GlimmerConfig& c, const Options& o)
                 dma_workers_.emplace_back([this, tid]() {
                     uint64_t seen = 0;
                     for (;;) {
-                        const CopyOp* ops   = nullptr;
-                        size_t        n_ops = 0;
-                        size_t        total = 0;
-                        {
-                            std::unique_lock<std::mutex> lk(dma_mu_);
-                            dma_cv_.wait(lk, [&]() { return dma_stop_ || dma_gen_ != seen; });
-                            if (dma_stop_) return;
-                            seen  = dma_gen_;
-                            ops   = dma_ops_;
-                            n_ops = dma_ops_count_;
-                            total = dma_total_bytes_;
-                        }
-                        constexpr int kThreads = kHelpers + 1;
-                        const size_t  b0       = (total * static_cast<size_t>(tid)) / kThreads;
-                        const size_t  b1       = (total * static_cast<size_t>(tid + 1)) / kThreads;
-                        size_t        cur      = 0;
-                        for (size_t i = 0; i < n_ops; ++i) {
-                            const size_t next = cur + ops[i].len;
-                            if (next > b0 && cur < b1) {
-                                const size_t s = (b0 > cur) ? (b0 - cur) : 0;
-                                const size_t e = (b1 < next) ? (b1 - cur) : ops[i].len;
-                                std::memcpy(ops[i].dst + s, ops[i].src + s, e - s);
+                        const uint64_t g = dma_work_gen_.load(std::memory_order_acquire);
+                        if (g != seen) {
+                            seen                   = g;
+                            const CopyOp* ops      = dma_ops_;
+                            const size_t  n_ops    = dma_ops_count_;
+                            const size_t  total    = dma_total_bytes_;
+                            constexpr int kThreads = kHelpers + 1;
+                            const size_t  b0       = (total * static_cast<size_t>(tid)) / kThreads;
+                            const size_t  b1       = (total * static_cast<size_t>(tid + 1)) / kThreads;
+                            size_t        cur      = 0;
+                            for (size_t i = 0; i < n_ops; ++i) {
+                                const size_t next = cur + ops[i].len;
+                                if (next > b0 && cur < b1) {
+                                    const size_t s = (b0 > cur) ? (b0 - cur) : 0;
+                                    const size_t e = (b1 < next) ? (b1 - cur) : ops[i].len;
+                                    std::memcpy(ops[i].dst + s, ops[i].src + s, e - s);
+                                }
+                                cur = next;
+                                if (cur >= b1) break;
                             }
-                            cur = next;
-                            if (cur >= b1) break;
+                            dma_work_done_.fetch_add(1, std::memory_order_release);
+                            continue;
                         }
-                        {
-                            std::lock_guard<std::mutex> lk(dma_mu_);
-                            if (++dma_done_ == kHelpers) dma_done_cv_.notify_one();
+                        if (dma_stop_.load(std::memory_order_relaxed)) return;
+                        if (dma_burst_.load(std::memory_order_acquire)) {
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+                            _mm_pause();
+#endif
+                            continue;
                         }
+                        std::unique_lock<std::mutex> lk(dma_mu_);
+                        dma_cv_.wait(lk, [&]() {
+                            return dma_stop_.load(std::memory_order_relaxed) ||
+                                   dma_burst_.load(std::memory_order_acquire) ||
+                                   dma_work_gen_.load(std::memory_order_acquire) != seen;
+                        });
+                        if (dma_stop_.load(std::memory_order_relaxed)) return;
                     }
                 });
             }
@@ -425,8 +493,8 @@ void Engine::cleanup() noexcept {
     if (!dma_workers_.empty()) {
         {
             std::lock_guard<std::mutex> lk(dma_mu_);
-            dma_stop_ = true;
-            ++dma_gen_;
+            dma_stop_.store(true, std::memory_order_release);
+            dma_burst_.store(false, std::memory_order_release);
         }
         dma_cv_.notify_all();
         for (std::thread& t : dma_workers_) {
@@ -593,8 +661,10 @@ uint64_t Engine::kv_bytes(int dev) const {
 void Engine::reset() {
     cached_tokens_.clear();
     cached_spans_.clear();
-    kv_len_         = 0;
-    active_snap_id_ = 0;
+    kv_len_           = 0;
+    gpu_swa_floor_    = 0;
+    gpu_df_swa_floor_ = 0;
+    active_snap_id_   = 0;
     if (dflash_) dflash_->reset();
     for (Shard& s : shards_) {
         CUDA_CHECK(cudaSetDevice(s.device));
@@ -607,29 +677,35 @@ uint8_t* Engine::shard_stage_slot(Shard& s, int slot) const {
     if (s.dma_dev_stage != nullptr) {
         return s.dma_dev_stage + static_cast<size_t>(slot) * dma_chunk_bytes_;
     }
-    // Zero-VRAM reuse of transient prefill FFN buffers (each >= 40.9 MiB at chunk=512 >= 2 x 16 MiB)!
-    uint8_t* base = reinterpret_cast<uint8_t*>((slot < 2) ? s.batch.ffn_gate : s.batch.ffn_up);
-    return base + static_cast<size_t>(slot & 1) * dma_chunk_bytes_;
+    // Zero-VRAM reuse of transient prefill FFN buffers (each >= 40.9 MiB at chunk=512 >= 8 x 4 MiB)!
+    constexpr int kHalfSlots = kDmaSlots / 2;
+    uint8_t*      base       = reinterpret_cast<uint8_t*>((slot < kHalfSlots) ? s.batch.ffn_gate : s.batch.ffn_up);
+    return base + static_cast<size_t>(slot % kHalfSlots) * dma_chunk_bytes_;
 }
 
 void Engine::parallel_memcpy(std::span<const CopyOp> ops, size_t total_bytes) {
     if (ops.empty() || total_bytes == 0) return;
-    if (dma_workers_.empty() || total_bytes < (512ull << 10)) {
+    if (dma_workers_.empty() || total_bytes < (256ull << 10)) {
         for (const CopyOp& op : ops) {
             if (op.len > 0) std::memcpy(op.dst, op.src, op.len);
         }
         return;
     }
-    const int n_threads = static_cast<int>(dma_workers_.size()) + 1;
-    {
-        std::lock_guard<std::mutex> lk(dma_mu_);
-        dma_ops_         = ops.data();
-        dma_ops_count_   = ops.size();
-        dma_total_bytes_ = total_bytes;
-        dma_done_        = 0;
-        ++dma_gen_;
+    const int kHelpers  = static_cast<int>(dma_workers_.size());
+    const int n_threads = kHelpers + 1;
+    dma_ops_            = ops.data();
+    dma_ops_count_      = ops.size();
+    dma_total_bytes_    = total_bytes;
+    dma_work_done_.store(0, std::memory_order_relaxed);
+    if (dma_burst_.load(std::memory_order_relaxed)) {
+        dma_work_gen_.fetch_add(1, std::memory_order_release);
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(dma_mu_);
+            dma_work_gen_.fetch_add(1, std::memory_order_release);
+        }
+        dma_cv_.notify_all();
     }
-    dma_cv_.notify_all();
 
     const size_t b1  = total_bytes / static_cast<size_t>(n_threads);
     size_t       cur = 0;
@@ -643,41 +719,130 @@ void Engine::parallel_memcpy(std::span<const CopyOp> ops, size_t total_bytes) {
         if (cur >= b1) break;
     }
 
-    std::unique_lock<std::mutex> lk(dma_mu_);
-    dma_done_cv_.wait(lk, [&]() { return dma_done_ == static_cast<int>(dma_workers_.size()); });
+    while (dma_work_done_.load(std::memory_order_acquire) < kHelpers) {
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
 }
 
-size_t Engine::snapshot_bytes(int kv_len, int df_kv_len, bool fp8) const {
+size_t Engine::snapshot_bytes(int kv_len, int df_kv_len, bool fp8, int swa_floor, int df_swa_floor,
+                              size_t* out_swa_header_bytes) const {
     const size_t row_val_b = (kv_q8_ || fp8) ? static_cast<size_t>(c_.kv_dim())
                                              : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
     const size_t row_scl_b = (kv_q8_ || fp8) ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
-    const size_t n_swa     = static_cast<size_t>(std::min(kv_len, swa_ring_));
-    size_t       total     = 0;
+    const size_t n_swa     = ((kv_len >= swa_ring_) || (swa_floor > 0)) ? static_cast<size_t>(swa_ring_)
+                                                                        : static_cast<size_t>(kv_len);
+    size_t       swa_bytes = 0;
+    size_t       glb_bytes = 0;
     for (const Shard& s : shards_) {
         for (const KvCache& kv : s.kv) {
-            const size_t cells = (kv.ring_cap == 0) ? static_cast<size_t>(kv_len) : n_swa;
-            total += 2 * cells * (row_val_b + row_scl_b);
+            if (kv.ring_cap == 0) {
+                glb_bytes += 2 * static_cast<size_t>(kv_len) * (row_val_b + row_scl_b);
+            } else {
+                swa_bytes += 2 * n_swa * (row_val_b + row_scl_b);
+            }
         }
     }
     if (dflash_ && df_kv_len > 0) {
-        const size_t df_cells  = static_cast<size_t>(std::min(df_kv_len, dflash_->ring_cap()));
-        const size_t df_elems  = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
-        const size_t df_slice  = fp8 ? (df_elems + (df_elems / kKvBlock) * sizeof(__half))
-                                     : (df_cells * dflash_->kv_cell_bytes());
-        total += dflash_->kv_caches().size() * 2 * df_slice;
+        const size_t df_cells = ((df_kv_len >= dflash_->ring_cap()) || (df_swa_floor > 0))
+                                    ? static_cast<size_t>(dflash_->ring_cap())
+                                    : static_cast<size_t>(df_kv_len);
+        const size_t df_elems = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
+        const size_t df_slice =
+            fp8 ? (df_elems + (df_elems / kKvBlock) * sizeof(__half)) : (df_cells * dflash_->kv_cell_bytes());
+        swa_bytes += dflash_->kv_caches().size() * 2 * df_slice;
     }
-    return total;
+    if (out_swa_header_bytes != nullptr) *out_swa_header_bytes = swa_bytes;
+    return swa_bytes + glb_bytes;
 }
 
-void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices) {
+void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices, bool host_pinned) {
+    if (slices.empty()) return;
+    size_t total_bytes = 0;
+    for (const DmaSlice& sl : slices) total_bytes += sl.len;
+    if (total_bytes == 0) return;
+
+    if (host_pinned) {
+        CUDA_CHECK(cudaSetDevice(s.device));
+        CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+        size_t i = 0;
+        while (i < slices.size()) {
+            const size_t   len0       = slices[i].len;
+            const uint32_t aid0       = slices[i].arena_id;
+            const auto*    src0       = static_cast<const uint8_t*>(slices[i].dev);
+            uint8_t*       dst0       = slices[i].host;
+            size_t         src_stride = 0;
+            size_t         dst_stride = 0;
+            size_t         batch      = 1;
+            while (aid0 != 0 && len0 <= (16ull << 20) && i + batch < slices.size() &&
+                   slices[i + batch].arena_id == aid0 && slices[i + batch].len == len0 &&
+                   static_cast<const uint8_t*>(slices[i + batch].dev) >=
+                       static_cast<const uint8_t*>(slices[i + batch - 1].dev) + len0 &&
+                   slices[i + batch].host >= slices[i + batch - 1].host + len0) {
+                const size_t ss = static_cast<size_t>(static_cast<const uint8_t*>(slices[i + batch].dev) -
+                                                      static_cast<const uint8_t*>(slices[i + batch - 1].dev));
+                const size_t ds = static_cast<size_t>(slices[i + batch].host - slices[i + batch - 1].host);
+                if (ss > (64ull << 20) || ds > (64ull << 20)) break;
+                if (batch == 1) {
+                    src_stride = ss;
+                    dst_stride = ds;
+                } else if (ss != src_stride || ds != dst_stride) {
+                    break;
+                }
+                ++batch;
+            }
+            if (len0 > 0) {
+                if (batch > 1) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst0, dst_stride, src0, src_stride, len0, batch,
+                                                 cudaMemcpyDeviceToHost, s.dma_stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(dst0, src0, len0, cudaMemcpyDeviceToHost, s.dma_stream));
+                }
+            }
+            i += batch;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+        return;
+    }
+
+    struct BurstScope {
+        Engine* e;
+        BurstScope(Engine* eng) : e(eng) {
+            if (!e->dma_workers_.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(e->dma_mu_);
+                    e->dma_burst_.store(true, std::memory_order_release);
+                }
+                e->dma_cv_.notify_all();
+            }
+        }
+        ~BurstScope() {
+            if (!e->dma_workers_.empty()) {
+                std::lock_guard<std::mutex> lk(e->dma_mu_);
+                e->dma_burst_.store(false, std::memory_order_release);
+            }
+        }
+    } burst_guard(this);
+    const size_t eff_chunk =
+        std::clamp<size_t>(((total_bytes + kDmaSlots - 1) / kDmaSlots) & ~size_t(4095), 512ull << 10, dma_chunk_bytes_);
+
     CUDA_CHECK(cudaSetDevice(s.device));
     CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
     CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
 
-    std::vector<CopyOp> pend[kDmaSlots];
-    size_t              pend_bytes[kDmaSlots] = {};
-    bool                ev_armed[kDmaSlots]   = {};
+    struct DevGather {
+        const uint8_t* src;
+        size_t         pin_off;
+        size_t         len;
+    };
+    std::vector<CopyOp>    pend[kDmaSlots];
+    std::vector<DevGather> dev_ops;
+    size_t                 pend_bytes[kDmaSlots] = {};
+    bool                   ev_armed[kDmaSlots]   = {};
     for (int b = 0; b < kDmaSlots; ++b) pend[b].reserve(64);
+    dev_ops.reserve(64);
     int    slot    = 0;
     size_t pin_pos = 0;
 
@@ -691,7 +856,46 @@ void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     };
     auto flush_slot = [&]() {
         if (pin_pos == 0) return;
+        if (dev_ops.size() <= 2) {
+            for (const DevGather& dg : dev_ops) {
+                CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot] + dg.pin_off, dg.src, dg.len, cudaMemcpyDeviceToHost,
+                                           s.dma_stream));
+            }
+        } else {
+            uint8_t* dev_buf = shard_stage_slot(s, slot);
+            size_t   i       = 0;
+            while (i < dev_ops.size()) {
+                const size_t   len0       = dev_ops[i].len;
+                const uint8_t* src0       = dev_ops[i].src;
+                uint8_t*       dst0       = dev_buf + dev_ops[i].pin_off;
+                size_t         src_stride = 0;
+                size_t         dst_stride = 0;
+                uint32_t       batch      = 1;
+                while (i + batch < dev_ops.size() && batch < 65535 && dev_ops[i + batch].len == len0 &&
+                       dev_ops[i + batch].src >= src0 && (dev_buf + dev_ops[i + batch].pin_off) >= dst0) {
+                    const size_t ss = static_cast<size_t>(dev_ops[i + batch].src - dev_ops[i + batch - 1].src);
+                    const size_t ds = dev_ops[i + batch].pin_off - dev_ops[i + batch - 1].pin_off;
+                    if (batch == 1) {
+                        src_stride = ss;
+                        dst_stride = ds;
+                    } else if (ss != src_stride || ds != dst_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                const unsigned gx = static_cast<unsigned>(std::min<size_t>((len0 + 4095) / 4096, 1024));
+                kv_strided_copy_kernel<<<dim3(std::max(1u, gx), batch), 256, 0, s.stream>>>(
+                    dst0, dst_stride, src0, src_stride, len0, batch);
+                CUDA_CHECK(cudaGetLastError());
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+            CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot], dev_buf, pin_pos, cudaMemcpyDeviceToHost, s.dma_stream));
+        }
         CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        (void)cudaEventQuery(s.dma_ev[slot]); // force immediate WDDM command submission
+        dev_ops.clear();
         ev_armed[slot] = true;
         slot           = (slot + 1) & (kDmaSlots - 1);
         pin_pos        = 0;
@@ -701,21 +905,95 @@ void Engine::dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     for (const DmaSlice& sl : slices) {
         size_t off = 0;
         while (off < sl.len) {
-            const size_t take = std::min(dma_chunk_bytes_ - pin_pos, sl.len - off);
-            CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot] + pin_pos, static_cast<const uint8_t*>(sl.dev) + off, take,
-                                       cudaMemcpyDeviceToHost, s.dma_stream));
+            const size_t aligned = (pin_pos + 15) & ~size_t(15);
+            if (pin_pos > 0 && aligned >= eff_chunk) flush_slot();
+            pin_pos           = (pin_pos + 15) & ~size_t(15);
+            const size_t take = std::min(eff_chunk - pin_pos, sl.len - off);
+            dev_ops.push_back({static_cast<const uint8_t*>(sl.dev) + off, pin_pos, take});
             pend[slot].push_back({sl.host + off, dma_pin_[slot] + pin_pos, take});
             pend_bytes[slot] += take;
             pin_pos += take;
             off += take;
-            if (pin_pos == dma_chunk_bytes_) flush_slot();
+            if (pin_pos >= eff_chunk) flush_slot();
         }
     }
     flush_slot();
     for (int b = 0; b < kDmaSlots; ++b) drain((slot + b) & (kDmaSlots - 1));
 }
 
-void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices) {
+void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices, bool host_pinned) {
+    if (slices.empty()) return;
+    size_t total_bytes = 0;
+    for (const DmaSlice& sl : slices) total_bytes += sl.len;
+    if (total_bytes == 0) return;
+
+    if (host_pinned) {
+        CUDA_CHECK(cudaSetDevice(s.device));
+        CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+        size_t i = 0;
+        while (i < slices.size()) {
+            const size_t   len0       = slices[i].len;
+            const uint32_t aid0       = slices[i].arena_id;
+            auto*          dst0       = static_cast<uint8_t*>(slices[i].dev);
+            const auto*    src0       = slices[i].host;
+            size_t         dst_stride = 0;
+            size_t         src_stride = 0;
+            size_t         batch      = 1;
+            while (aid0 != 0 && len0 <= (16ull << 20) && i + batch < slices.size() &&
+                   slices[i + batch].arena_id == aid0 && slices[i + batch].len == len0 &&
+                   static_cast<uint8_t*>(slices[i + batch].dev) >=
+                       static_cast<uint8_t*>(slices[i + batch - 1].dev) + len0 &&
+                   slices[i + batch].host >= slices[i + batch - 1].host + len0) {
+                const size_t ds = static_cast<size_t>(static_cast<uint8_t*>(slices[i + batch].dev) -
+                                                      static_cast<uint8_t*>(slices[i + batch - 1].dev));
+                const size_t ss = static_cast<size_t>(slices[i + batch].host - slices[i + batch - 1].host);
+                if (ds > (64ull << 20) || ss > (64ull << 20)) break;
+                if (batch == 1) {
+                    dst_stride = ds;
+                    src_stride = ss;
+                } else if (ds != dst_stride || ss != src_stride) {
+                    break;
+                }
+                ++batch;
+            }
+            if (len0 > 0) {
+                if (batch > 1) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst0, dst_stride, src0, src_stride, len0, batch,
+                                                 cudaMemcpyHostToDevice, s.dma_stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(dst0, src0, len0, cudaMemcpyHostToDevice, s.dma_stream));
+                }
+            }
+            i += batch;
+        }
+        CUDA_CHECK(cudaEventRecord(s.dma_ev[0], s.dma_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[0], 0));
+        CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+        return;
+    }
+
+    struct BurstScope {
+        Engine* e;
+        BurstScope(Engine* eng) : e(eng) {
+            if (!e->dma_workers_.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(e->dma_mu_);
+                    e->dma_burst_.store(true, std::memory_order_release);
+                }
+                e->dma_cv_.notify_all();
+            }
+        }
+        ~BurstScope() {
+            if (!e->dma_workers_.empty()) {
+                std::lock_guard<std::mutex> lk(e->dma_mu_);
+                e->dma_burst_.store(false, std::memory_order_release);
+            }
+        }
+    } burst_guard(this);
+    const size_t eff_chunk =
+        std::clamp<size_t>(((total_bytes + kDmaSlots - 1) / kDmaSlots) & ~size_t(4095), 512ull << 10, dma_chunk_bytes_);
+
     CUDA_CHECK(cudaSetDevice(s.device));
     CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
     CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
@@ -730,20 +1008,61 @@ void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     host_ops.reserve(64);
     dev_ops.reserve(64);
 
-    bool   busy[kDmaSlots] = {};
-    int    slot            = 0;
-    size_t pin_pos         = 0;
-    size_t host_bytes      = 0;
+    bool   busy_h2d[kDmaSlots]   = {};
+    bool   busy_stage[kDmaSlots] = {};
+    int    slot                  = 0;
+    size_t pin_pos               = 0;
+    size_t host_bytes            = 0;
 
     auto flush_slot = [&]() {
         if (pin_pos == 0) return;
         parallel_memcpy(host_ops, host_bytes);
-        for (const DevCopy& dc : dev_ops) {
-            CUDA_CHECK(cudaMemcpyAsync(dc.dst, dma_pin_[slot] + dc.pin_off, dc.len, cudaMemcpyHostToDevice,
-                                       s.dma_stream));
+        if (dev_ops.size() <= 2) {
+            for (const DevCopy& dc : dev_ops) {
+                CUDA_CHECK(cudaMemcpyAsync(dc.dst, dma_pin_[slot] + dc.pin_off, dc.len, cudaMemcpyHostToDevice,
+                                           s.dma_stream));
+            }
+            CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+            (void)cudaEventQuery(s.dma_ev[slot]); // force immediate WDDM command submission
+            busy_h2d[slot] = true;
+        } else {
+            uint8_t* dev_buf = shard_stage_slot(s, slot);
+            CUDA_CHECK(cudaMemcpyAsync(dev_buf, dma_pin_[slot], pin_pos, cudaMemcpyHostToDevice, s.dma_stream));
+            CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+            (void)cudaEventQuery(s.dma_ev[slot]);
+            busy_h2d[slot] = true;
+
+            CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[slot], 0));
+            size_t i = 0;
+            while (i < dev_ops.size()) {
+                const size_t   len0       = dev_ops[i].len;
+                uint8_t*       dst0       = dev_ops[i].dst;
+                const uint8_t* src0       = dev_buf + dev_ops[i].pin_off;
+                size_t         dst_stride = 0;
+                size_t         src_stride = 0;
+                uint32_t       batch      = 1;
+                while (i + batch < dev_ops.size() && batch < 65535 && dev_ops[i + batch].len == len0 &&
+                       dev_ops[i + batch].dst >= dst0 && (dev_buf + dev_ops[i + batch].pin_off) >= src0) {
+                    const size_t ds = static_cast<size_t>(dev_ops[i + batch].dst - dev_ops[i + batch - 1].dst);
+                    const size_t ss = dev_ops[i + batch].pin_off - dev_ops[i + batch - 1].pin_off;
+                    if (batch == 1) {
+                        dst_stride = ds;
+                        src_stride = ss;
+                    } else if (ds != dst_stride || ss != src_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                const unsigned gx = static_cast<unsigned>(std::min<size_t>((len0 + 4095) / 4096, 1024));
+                kv_strided_copy_kernel<<<dim3(std::max(1u, gx), batch), 256, 0, s.stream>>>(
+                    dst0, dst_stride, src0, src_stride, len0, batch);
+                CUDA_CHECK(cudaGetLastError());
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+            (void)cudaEventQuery(s.stage_ev[slot]);
+            busy_stage[slot] = true;
         }
-        CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
-        busy[slot] = true;
         host_ops.clear();
         dev_ops.clear();
         host_bytes = 0;
@@ -754,33 +1073,210 @@ void Engine::dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices) {
     for (const DmaSlice& sl : slices) {
         size_t off = 0;
         while (off < sl.len) {
-            if (pin_pos == 0 && busy[slot]) {
-                CUDA_CHECK(cudaEventSynchronize(s.dma_ev[slot]));
-                busy[slot] = false;
+            size_t aligned = (pin_pos + 15) & ~size_t(15);
+            if (pin_pos > 0 && aligned >= eff_chunk) {
+                flush_slot();
+                aligned = 0;
             }
-            const size_t take = std::min(dma_chunk_bytes_ - pin_pos, sl.len - off);
+            if (pin_pos == 0) {
+                if (busy_h2d[slot]) {
+                    CUDA_CHECK(cudaEventSynchronize(s.dma_ev[slot]));
+                    busy_h2d[slot] = false;
+                }
+                if (busy_stage[slot]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+                    busy_stage[slot] = false;
+                }
+            }
+            pin_pos           = aligned;
+            const size_t take = std::min(eff_chunk - pin_pos, sl.len - off);
             host_ops.push_back({dma_pin_[slot] + pin_pos, sl.host + off, take});
             dev_ops.push_back({static_cast<uint8_t*>(sl.dev) + off, pin_pos, take});
             host_bytes += take;
             pin_pos += take;
             off += take;
-            if (pin_pos == dma_chunk_bytes_) flush_slot();
+            if (pin_pos >= eff_chunk) flush_slot();
         }
     }
     flush_slot();
-    CUDA_CHECK(cudaEventRecord(s.dma_ev[0], s.dma_stream));
-    CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[0], 0));
     CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+    CUDA_CHECK(cudaStreamSynchronize(s.stream));
 }
 
-void Engine::dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices) {
-    CUDA_CHECK(cudaSetDevice(s.device));
-    constexpr size_t kBlkBytes = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
+void Engine::dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices, bool host_pinned) {
+    if (slices.empty()) return;
+    constexpr size_t kBlkBytes   = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
+    size_t           total_bytes = 0;
+    for (const Fp8DmaSlice& sl : slices) total_bytes += sl.n_blocks * kBlkBytes;
+    if (total_bytes == 0) return;
 
+    if (host_pinned) {
+        CUDA_CHECK(cudaSetDevice(s.device));
+        struct DirectCompOp {
+            const __half* src;
+            uint8_t*      host_q;
+            uint8_t*      host_d;
+            size_t        pin_off;
+            size_t        n_blocks;
+        };
+        std::vector<DirectCompOp> ops;
+        ops.reserve(128);
+        bool   busy_d2h[kDmaSlots] = {};
+        int    slot                = 0;
+        size_t pin_pos             = 0;
+
+        auto flush_direct = [&]() {
+            if (pin_pos == 0) return;
+            uint8_t* dev_buf = shard_stage_slot(s, slot);
+            size_t   i       = 0;
+            while (i < ops.size()) {
+                const size_t  nb0      = ops[i].n_blocks;
+                const size_t  qb       = nb0 * kKvBlock;
+                const size_t  db       = nb0 * sizeof(__half);
+                const __half* src0     = ops[i].src;
+                uint8_t*      dst0     = dev_buf + ops[i].pin_off;
+                uint8_t*      hq0      = ops[i].host_q;
+                uint8_t*      hd0      = ops[i].host_d;
+                size_t        s_stride = 0, p_stride = 0, hq_stride = 0, hd_stride = 0;
+                uint32_t      batch    = 1;
+                while (i + batch < ops.size() && batch < 65535 && ops[i + batch].n_blocks == nb0 &&
+                       ops[i + batch].src >= ops[i + batch - 1].src + nb0 * kKvBlock &&
+                       ops[i + batch].pin_off >= ops[i + batch - 1].pin_off + qb + db &&
+                       ops[i + batch].host_q >= ops[i + batch - 1].host_q + qb &&
+                       ops[i + batch].host_d >= ops[i + batch - 1].host_d + db) {
+                    const size_t ss = static_cast<size_t>(ops[i + batch].src - ops[i + batch - 1].src);
+                    const size_t ps = ops[i + batch].pin_off - ops[i + batch - 1].pin_off;
+                    const size_t qs = static_cast<size_t>(ops[i + batch].host_q - ops[i + batch - 1].host_q);
+                    const size_t ds = static_cast<size_t>(ops[i + batch].host_d - ops[i + batch - 1].host_d);
+                    if (batch == 1) {
+                        s_stride  = ss;
+                        p_stride  = ps;
+                        hq_stride = qs;
+                        hd_stride = ds;
+                    } else if (ss != s_stride || ps != p_stride || qs != hq_stride || ds != hd_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                const unsigned grid = static_cast<unsigned>((nb0 + 7) / 8);
+                kv_fp8_compress_batch_kernel<<<dim3(grid, batch), 256, 0, s.stream>>>(src0, s_stride, dst0, p_stride,
+                                                                                      nb0);
+                CUDA_CHECK(cudaGetLastError());
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+            i = 0;
+            while (i < ops.size()) {
+                const size_t nb0       = ops[i].n_blocks;
+                const size_t qb        = nb0 * kKvBlock;
+                const size_t db        = nb0 * sizeof(__half);
+                uint8_t*     src0      = dev_buf + ops[i].pin_off;
+                uint8_t*     hq0       = ops[i].host_q;
+                uint8_t*     hd0       = ops[i].host_d;
+                size_t       p_stride  = 0, hq_stride = 0, hd_stride = 0;
+                size_t       batch     = 1;
+                while (qb <= (16ull << 20) && i + batch < ops.size() && ops[i + batch].n_blocks == nb0 &&
+                       ops[i + batch].pin_off >= ops[i + batch - 1].pin_off + qb + db &&
+                       ops[i + batch].host_q >= ops[i + batch - 1].host_q + qb &&
+                       ops[i + batch].host_d >= ops[i + batch - 1].host_d + db) {
+                    const size_t ps = ops[i + batch].pin_off - ops[i + batch - 1].pin_off;
+                    const size_t qs = static_cast<size_t>(ops[i + batch].host_q - ops[i + batch - 1].host_q);
+                    const size_t ds = static_cast<size_t>(ops[i + batch].host_d - ops[i + batch - 1].host_d);
+                    if (ps > (64ull << 20) || qs > (64ull << 20) || ds > (64ull << 20)) break;
+                    if (batch == 1) {
+                        p_stride  = ps;
+                        hq_stride = qs;
+                        hd_stride = ds;
+                    } else if (ps != p_stride || qs != hq_stride || ds != hd_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                if (batch > 1) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(hq0, hq_stride, src0, p_stride, qb, batch, cudaMemcpyDeviceToHost,
+                                                 s.dma_stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(hd0, hd_stride, src0 + qb, p_stride, db, batch, cudaMemcpyDeviceToHost,
+                                                 s.dma_stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(hq0, src0, qb, cudaMemcpyDeviceToHost, s.dma_stream));
+                    CUDA_CHECK(cudaMemcpyAsync(hd0, src0 + qb, db, cudaMemcpyDeviceToHost, s.dma_stream));
+                }
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+            busy_d2h[slot] = true;
+            ops.clear();
+            pin_pos = 0;
+            slot    = (slot + 1) & (kDmaSlots - 1);
+        };
+
+        for (const Fp8DmaSlice& sl : slices) {
+            size_t blk_off = 0;
+            while (blk_off < sl.n_blocks) {
+                size_t aligned = (pin_pos + 15) & ~size_t(15);
+                if (pin_pos > 0 && aligned + 8 * kBlkBytes > dma_chunk_bytes_) {
+                    flush_direct();
+                    aligned = 0;
+                }
+                if (pin_pos == 0 && busy_d2h[slot]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[slot], 0));
+                    busy_d2h[slot] = false;
+                }
+                pin_pos            = aligned;
+                const size_t avail = dma_chunk_bytes_ - pin_pos;
+                size_t       max_b = (avail / kBlkBytes) & ~size_t(7);
+                if (max_b == 0) max_b = avail / kBlkBytes;
+                const size_t take_blk = std::min(max_b, sl.n_blocks - blk_off);
+                const size_t qb       = take_blk * kKvBlock;
+                const size_t db       = take_blk * sizeof(__half);
+                ops.push_back({sl.dev + blk_off * kKvBlock, sl.host_q + blk_off * kKvBlock,
+                               sl.host_d + blk_off * sizeof(__half), pin_pos, take_blk});
+                pin_pos += qb + db;
+                blk_off += take_blk;
+                if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > dma_chunk_bytes_) flush_direct();
+            }
+        }
+        flush_direct();
+        CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+        CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        return;
+    }
+
+    struct BurstScope {
+        Engine* e;
+        BurstScope(Engine* eng) : e(eng) {
+            if (!e->dma_workers_.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(e->dma_mu_);
+                    e->dma_burst_.store(true, std::memory_order_release);
+                }
+                e->dma_cv_.notify_all();
+            }
+        }
+        ~BurstScope() {
+            if (!e->dma_workers_.empty()) {
+                std::lock_guard<std::mutex> lk(e->dma_mu_);
+                e->dma_burst_.store(false, std::memory_order_release);
+            }
+        }
+    } burst_guard(this);
+    const size_t eff_chunk =
+        std::clamp<size_t>(((total_bytes + kDmaSlots - 1) / kDmaSlots) & ~size_t(4095), 512ull << 10, dma_chunk_bytes_);
+
+    CUDA_CHECK(cudaSetDevice(s.device));
+
+    struct CompOp {
+        const __half* src;
+        size_t        pin_off;
+        size_t        n_blocks;
+    };
     std::vector<CopyOp> pend[kDmaSlots];
+    std::vector<CompOp> comp_ops;
     size_t              pend_bytes[kDmaSlots] = {};
     bool                ev_armed[kDmaSlots]   = {};
     for (int b = 0; b < kDmaSlots; ++b) pend[b].reserve(128);
+    comp_ops.reserve(64);
     int    slot    = 0;
     size_t pin_pos = 0;
 
@@ -795,11 +1291,38 @@ void Engine::dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
     auto flush_slot = [&]() {
         if (pin_pos == 0) return;
         uint8_t* dev_buf = shard_stage_slot(s, slot);
+        size_t   i       = 0;
+        while (i < comp_ops.size()) {
+            const size_t  nb0        = comp_ops[i].n_blocks;
+            const __half* src0       = comp_ops[i].src;
+            uint8_t*      dst0       = dev_buf + comp_ops[i].pin_off;
+            size_t        src_stride = 0;
+            size_t        dst_stride = 0;
+            uint32_t      batch      = 1;
+            while (i + batch < comp_ops.size() && batch < 65535 && comp_ops[i + batch].n_blocks == nb0 &&
+                   comp_ops[i + batch].src >= src0 && comp_ops[i + batch].pin_off >= comp_ops[i + batch - 1].pin_off) {
+                const size_t ss = static_cast<size_t>(comp_ops[i + batch].src - comp_ops[i + batch - 1].src);
+                const size_t ds = comp_ops[i + batch].pin_off - comp_ops[i + batch - 1].pin_off;
+                if (batch == 1) {
+                    src_stride = ss;
+                    dst_stride = ds;
+                } else if (ss != src_stride || ds != dst_stride) {
+                    break;
+                }
+                ++batch;
+            }
+            const unsigned grid = static_cast<unsigned>((nb0 + 7) / 8);
+            kv_fp8_compress_batch_kernel<<<dim3(grid, batch), 256, 0, s.stream>>>(src0, src_stride, dst0, dst_stride,
+                                                                                  nb0);
+            CUDA_CHECK(cudaGetLastError());
+            i += batch;
+        }
+        comp_ops.clear();
         CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
         CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
-        // Single coalesced 16 MiB PCIe Gen4 D2H burst for all slices packed into this slot!
         CUDA_CHECK(cudaMemcpyAsync(dma_pin_[slot], dev_buf, pin_pos, cudaMemcpyDeviceToHost, s.dma_stream));
         CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        (void)cudaEventQuery(s.dma_ev[slot]); // force immediate WDDM command submission
         ev_armed[slot] = true;
         slot           = (slot + 1) & (kDmaSlots - 1);
         pin_pos        = 0;
@@ -810,38 +1333,185 @@ void Engine::dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
         size_t blk_off = 0;
         while (blk_off < sl.n_blocks) {
             pin_pos = (pin_pos + 15) & ~size_t(15);
-            if (pin_pos + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
-            const size_t avail   = dma_chunk_bytes_ - pin_pos;
+            if (pin_pos + 8 * kBlkBytes > eff_chunk) flush_slot();
+            const size_t avail   = eff_chunk - pin_pos;
             size_t       max_blk = (avail / kBlkBytes) & ~size_t(7);
             if (max_blk == 0) max_blk = avail / kBlkBytes;
             const size_t take_blk = std::min(max_blk, sl.n_blocks - blk_off);
             const size_t q_b      = take_blk * kKvBlock;
             const size_t d_b      = take_blk * sizeof(__half);
-            uint8_t*     dev_buf  = shard_stage_slot(s, slot);
-            auto*        dev_q    = reinterpret_cast<int8_t*>(dev_buf + pin_pos);
-            auto*        dev_d    = reinterpret_cast<__half*>(dev_buf + pin_pos + q_b);
 
-            const unsigned grid = static_cast<unsigned>((take_blk + 7) / 8);
-            kv_fp8_compress_kernel<<<grid, 256, 0, s.stream>>>(sl.dev + blk_off * kKvBlock, dev_q, dev_d, take_blk);
-            CUDA_CHECK(cudaGetLastError());
-
+            comp_ops.push_back({sl.dev + blk_off * kKvBlock, pin_pos, take_blk});
             pend[slot].push_back({sl.host_q + blk_off * kKvBlock, dma_pin_[slot] + pin_pos, q_b});
             pend[slot].push_back({sl.host_d + blk_off * sizeof(__half), dma_pin_[slot] + pin_pos + q_b, d_b});
             pend_bytes[slot] += q_b + d_b;
             pin_pos += q_b + d_b;
             blk_off += take_blk;
-            if (pin_pos + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
+            if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > eff_chunk) flush_slot();
         }
     }
     flush_slot();
     for (int b = 0; b < kDmaSlots; ++b) drain((slot + b) & (kDmaSlots - 1));
 }
 
-void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices) {
+void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices, bool host_pinned) {
+    if (slices.empty()) return;
+    constexpr size_t kBlkBytes   = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
+    size_t           total_bytes = 0;
+    for (const Fp8DmaSlice& sl : slices) total_bytes += sl.n_blocks * kBlkBytes;
+    if (total_bytes == 0) return;
+
+    if (host_pinned) {
+        CUDA_CHECK(cudaSetDevice(s.device));
+        CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
+        struct DirectDecompOp {
+            __half*        dst;
+            const uint8_t* host_q;
+            const uint8_t* host_d;
+            size_t         pin_off;
+            size_t         n_blocks;
+        };
+        std::vector<DirectDecompOp> ops;
+        ops.reserve(128);
+        bool   busy_decomp[kDmaSlots] = {};
+        int    slot                   = 0;
+        size_t pin_pos                = 0;
+
+        auto flush_direct = [&]() {
+            if (pin_pos == 0) return;
+            uint8_t* dev_buf = shard_stage_slot(s, slot);
+            size_t   i       = 0;
+            while (i < ops.size()) {
+                const size_t   nb0       = ops[i].n_blocks;
+                const size_t   qb        = nb0 * kKvBlock;
+                const size_t   db        = nb0 * sizeof(__half);
+                uint8_t*       dst0      = dev_buf + ops[i].pin_off;
+                const uint8_t* hq0       = ops[i].host_q;
+                const uint8_t* hd0       = ops[i].host_d;
+                size_t         p_stride  = 0, hq_stride = 0, hd_stride = 0;
+                size_t         batch     = 1;
+                while (qb <= (16ull << 20) && i + batch < ops.size() && ops[i + batch].n_blocks == nb0 &&
+                       ops[i + batch].pin_off >= ops[i + batch - 1].pin_off + qb + db &&
+                       ops[i + batch].host_q >= ops[i + batch - 1].host_q + qb &&
+                       ops[i + batch].host_d >= ops[i + batch - 1].host_d + db) {
+                    const size_t ps = ops[i + batch].pin_off - ops[i + batch - 1].pin_off;
+                    const size_t qs = static_cast<size_t>(ops[i + batch].host_q - ops[i + batch - 1].host_q);
+                    const size_t ds = static_cast<size_t>(ops[i + batch].host_d - ops[i + batch - 1].host_d);
+                    if (ps > (64ull << 20) || qs > (64ull << 20) || ds > (64ull << 20)) break;
+                    if (batch == 1) {
+                        p_stride  = ps;
+                        hq_stride = qs;
+                        hd_stride = ds;
+                    } else if (ps != p_stride || qs != hq_stride || ds != hd_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                if (batch > 1) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst0, p_stride, hq0, hq_stride, qb, batch, cudaMemcpyHostToDevice,
+                                                 s.dma_stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst0 + qb, p_stride, hd0, hd_stride, db, batch, cudaMemcpyHostToDevice,
+                                                 s.dma_stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(dst0, hq0, qb, cudaMemcpyHostToDevice, s.dma_stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dst0 + qb, hd0, db, cudaMemcpyHostToDevice, s.dma_stream));
+                }
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[slot], 0));
+            i = 0;
+            while (i < ops.size()) {
+                const size_t   nb0      = ops[i].n_blocks;
+                const size_t   qb       = nb0 * kKvBlock;
+                const size_t   db       = nb0 * sizeof(__half);
+                const uint8_t* src0     = dev_buf + ops[i].pin_off;
+                __half*        dst0     = ops[i].dst;
+                size_t         p_stride = 0, d_stride = 0;
+                uint32_t       batch    = 1;
+                while (i + batch < ops.size() && batch < 65535 && ops[i + batch].n_blocks == nb0 &&
+                       ops[i + batch].dst >= ops[i + batch - 1].dst + nb0 * kKvBlock &&
+                       ops[i + batch].pin_off >= ops[i + batch - 1].pin_off + qb + db) {
+                    const size_t ps = ops[i + batch].pin_off - ops[i + batch - 1].pin_off;
+                    const size_t ds = static_cast<size_t>(ops[i + batch].dst - ops[i + batch - 1].dst);
+                    if (batch == 1) {
+                        p_stride = ps;
+                        d_stride = ds;
+                    } else if (ps != p_stride || ds != d_stride) {
+                        break;
+                    }
+                    ++batch;
+                }
+                const unsigned grid = static_cast<unsigned>((nb0 * 8 + 255) / 256);
+                kv_fp8_decompress_batch_kernel<<<dim3(grid, batch), 256, 0, s.stream>>>(src0, p_stride, dst0, d_stride,
+                                                                                        nb0);
+                CUDA_CHECK(cudaGetLastError());
+                i += batch;
+            }
+            CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+            busy_decomp[slot] = true;
+            ops.clear();
+            pin_pos = 0;
+            slot    = (slot + 1) & (kDmaSlots - 1);
+        };
+
+        for (const Fp8DmaSlice& sl : slices) {
+            size_t blk_off = 0;
+            while (blk_off < sl.n_blocks) {
+                size_t aligned = (pin_pos + 15) & ~size_t(15);
+                if (pin_pos > 0 && aligned + 8 * kBlkBytes > dma_chunk_bytes_) {
+                    flush_direct();
+                    aligned = 0;
+                }
+                if (pin_pos == 0 && busy_decomp[slot]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[slot], 0));
+                    busy_decomp[slot] = false;
+                }
+                pin_pos            = aligned;
+                const size_t avail = dma_chunk_bytes_ - pin_pos;
+                size_t       max_b = (avail / kBlkBytes) & ~size_t(7);
+                if (max_b == 0) max_b = avail / kBlkBytes;
+                const size_t take_blk = std::min(max_b, sl.n_blocks - blk_off);
+                const size_t qb       = take_blk * kKvBlock;
+                const size_t db       = take_blk * sizeof(__half);
+                ops.push_back({sl.dev + blk_off * kKvBlock, sl.host_q + blk_off * kKvBlock,
+                               sl.host_d + blk_off * sizeof(__half), pin_pos, take_blk});
+                pin_pos += qb + db;
+                blk_off += take_blk;
+                if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > dma_chunk_bytes_) flush_direct();
+            }
+        }
+        flush_direct();
+        CUDA_CHECK(cudaStreamSynchronize(s.dma_stream));
+        CUDA_CHECK(cudaStreamSynchronize(s.stream));
+        return;
+    }
+
+    struct BurstScope {
+        Engine* e;
+        BurstScope(Engine* eng) : e(eng) {
+            if (!e->dma_workers_.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(e->dma_mu_);
+                    e->dma_burst_.store(true, std::memory_order_release);
+                }
+                e->dma_cv_.notify_all();
+            }
+        }
+        ~BurstScope() {
+            if (!e->dma_workers_.empty()) {
+                std::lock_guard<std::mutex> lk(e->dma_mu_);
+                e->dma_burst_.store(false, std::memory_order_release);
+            }
+        }
+    } burst_guard(this);
+    const size_t eff_chunk =
+        std::clamp<size_t>(((total_bytes + kDmaSlots - 1) / kDmaSlots) & ~size_t(4095), 512ull << 10, dma_chunk_bytes_);
+
     CUDA_CHECK(cudaSetDevice(s.device));
     CUDA_CHECK(cudaEventRecord(s.stage_ev[0], s.stream));
     CUDA_CHECK(cudaStreamWaitEvent(s.dma_stream, s.stage_ev[0], 0));
-    constexpr size_t kBlkBytes = kKvBlock + sizeof(__half); // 34 B per 32 FP16 elements
 
     struct DecompOp {
         __half* dst;
@@ -866,17 +1536,39 @@ void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
         // Overlap PCIe Copy Engine (s.dma_stream) with SM Decompress Engine (s.stream)!
         CUDA_CHECK(cudaMemcpyAsync(dev_buf, dma_pin_[slot], pin_pos, cudaMemcpyHostToDevice, s.dma_stream));
         CUDA_CHECK(cudaEventRecord(s.dma_ev[slot], s.dma_stream));
+        (void)cudaEventQuery(s.dma_ev[slot]); // force immediate WDDM command submission
         busy_h2d[slot] = true;
 
         CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.dma_ev[slot], 0));
-        for (const DecompOp& op : decomp_ops) {
-            const auto*    src_q = reinterpret_cast<const int8_t*>(dev_buf + op.pin_off);
-            const auto*    src_d = reinterpret_cast<const __half*>(dev_buf + op.pin_off + op.n_blocks * kKvBlock);
-            const unsigned grid  = static_cast<unsigned>((op.n_blocks * 8 + 255) / 256);
-            kv_fp8_decompress_kernel<<<grid, 256, 0, s.stream>>>(src_q, src_d, op.dst, op.n_blocks);
+        size_t i = 0;
+        while (i < decomp_ops.size()) {
+            const size_t   nb0        = decomp_ops[i].n_blocks;
+            const uint8_t* src0       = dev_buf + decomp_ops[i].pin_off;
+            __half*        dst0       = decomp_ops[i].dst;
+            size_t         src_stride = 0;
+            size_t         dst_stride = 0;
+            uint32_t       batch      = 1;
+            while (i + batch < decomp_ops.size() && batch < 65535 && decomp_ops[i + batch].n_blocks == nb0 &&
+                   decomp_ops[i + batch].dst >= dst0 &&
+                   decomp_ops[i + batch].pin_off >= decomp_ops[i + batch - 1].pin_off) {
+                const size_t ss = decomp_ops[i + batch].pin_off - decomp_ops[i + batch - 1].pin_off;
+                const size_t ds = static_cast<size_t>(decomp_ops[i + batch].dst - decomp_ops[i + batch - 1].dst);
+                if (batch == 1) {
+                    src_stride = ss;
+                    dst_stride = ds;
+                } else if (ss != src_stride || ds != dst_stride) {
+                    break;
+                }
+                ++batch;
+            }
+            const unsigned grid = static_cast<unsigned>((nb0 * 8 + 255) / 256);
+            kv_fp8_decompress_batch_kernel<<<dim3(grid, batch), 256, 0, s.stream>>>(src0, src_stride, dst0, dst_stride,
+                                                                                    nb0);
             CUDA_CHECK(cudaGetLastError());
+            i += batch;
         }
         CUDA_CHECK(cudaEventRecord(s.stage_ev[slot], s.stream));
+        (void)cudaEventQuery(s.stage_ev[slot]);
         busy_decomp[slot] = true;
 
         host_ops.clear();
@@ -890,7 +1582,7 @@ void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
         size_t blk_off = 0;
         while (blk_off < sl.n_blocks) {
             size_t aligned_pos = (pin_pos + 15) & ~size_t(15);
-            if (pin_pos > 0 && aligned_pos + 8 * kBlkBytes > dma_chunk_bytes_) {
+            if (pin_pos > 0 && aligned_pos + 8 * kBlkBytes > eff_chunk) {
                 flush_slot();
                 aligned_pos = 0;
             }
@@ -905,7 +1597,7 @@ void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
                 }
             }
             pin_pos            = aligned_pos;
-            const size_t avail = dma_chunk_bytes_ - pin_pos;
+            const size_t avail = eff_chunk - pin_pos;
             size_t       max_b = (avail / kBlkBytes) & ~size_t(7);
             if (max_b == 0) max_b = avail / kBlkBytes;
             const size_t take_blk = std::min(max_b, sl.n_blocks - blk_off);
@@ -918,7 +1610,7 @@ void Engine::dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices
             host_bytes += q_b + d_b;
             pin_pos += q_b + d_b;
             blk_off += take_blk;
-            if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > dma_chunk_bytes_) flush_slot();
+            if (((pin_pos + 15) & ~size_t(15)) + 8 * kBlkBytes > eff_chunk) flush_slot();
         }
     }
     flush_slot();
@@ -945,26 +1637,87 @@ void Engine::evict_ram_cache_to(uint64_t target_bytes, uint64_t protect_id1, uin
 
 void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
     if (ram_cache_cap_bytes_ == 0 || kv_len_ < 64) return;
-    const int    df_len  = dflash_ ? dflash_->kv_len() : 0;
-    const bool   use_fp8 = ram_cache_fp8_ && !kv_q8_;
-    const size_t need    = snapshot_bytes(kv_len_, df_len, use_fp8);
+    const int    df_len        = dflash_ ? dflash_->kv_len() : 0;
+    const int    df_ring       = dflash_ ? dflash_->ring_cap() : 0;
+    const bool   use_fp8       = ram_cache_fp8_ && !kv_q8_;
+    const int    eff_swa_floor = std::max(gpu_swa_floor_, std::max(0, kv_len_ - swa_ring_));
+    const int    eff_df_floor  = (dflash_ && df_len > 0) ? std::max(gpu_df_swa_floor_, std::max(0, df_len - df_ring)) : 0;
+    size_t       swa_hdr_bytes = 0;
+    const size_t need          = snapshot_bytes(kv_len_, df_len, use_fp8, eff_swa_floor, eff_df_floor, &swa_hdr_bytes);
     if (need > ram_cache_cap_bytes_) return;
 
     const auto t0 = std::chrono::steady_clock::now();
 
     // Fast path: reuse active_snap_id_ in-place WITHOUT releasing already-faulted physical RAM pages!
-    KvSnapshot* dst      = nullptr;
-    uint64_t    reuse_id = 0;
+    KvSnapshot* dst              = nullptr;
+    uint64_t    reuse_id         = 0;
+    bool        preserved_swa    = false;
+    bool        preserved_df_swa = false;
+    int         old_kv_len       = 0;
+    int         old_df_kv_len    = 0;
+    int         old_swa_floor    = 0;
+    int         old_df_swa_floor = 0;
+    int         snap_lcp         = 0;
     if (active_snap_id_ != 0 && active_snap_id_ != protect_id) {
         for (KvSnapshot& s : ram_cache_) {
             if (s.id == active_snap_id_) {
-                reuse_id = s.id;
+                reuse_id             = s.id;
+                old_kv_len           = s.kv_len;
+                old_df_kv_len        = s.df_kv_len;
+                old_swa_floor        = s.swa_floor;
+                old_df_swa_floor     = s.df_swa_floor;
+                const int lim        = std::min({old_kv_len, kv_len_, static_cast<int>(s.tokens.size()),
+                                                 static_cast<int>(cached_tokens_.size())});
+                while (snap_lcp < lim && s.tokens[snap_lcp] == cached_tokens_[snap_lcp]) ++snap_lcp;
+                auto has_exact_span = [](const std::vector<ImageSpan>& list, const ImageSpan& x) {
+                    for (const ImageSpan& y : list) {
+                        if (y.start == x.start && y.count == x.count && y.hash == x.hash) return true;
+                    }
+                    return false;
+                };
+                for (const ImageSpan& sp : s.spans) {
+                    if (sp.start < snap_lcp && (!has_exact_span(cached_spans_, sp) || sp.start + sp.count > snap_lcp)) {
+                        snap_lcp = std::min(snap_lcp, sp.start);
+                    }
+                }
+                for (const ImageSpan& sp : cached_spans_) {
+                    if (sp.start < snap_lcp && (!has_exact_span(s.spans, sp) || sp.start + sp.count > snap_lcp)) {
+                        snap_lcp = std::min(snap_lcp, sp.start);
+                    }
+                }
+                const bool same_fmt  = (s.fp8 == use_fp8);
+                const bool old_full  = (old_kv_len >= swa_ring_) || (old_swa_floor > 0);
+                const bool new_full  = (kv_len_ >= swa_ring_) || (eff_swa_floor > 0);
+                const bool old_df_ok = !dflash_ || (old_df_kv_len > 0 && ((old_df_kv_len >= df_ring) || (old_df_swa_floor > 0)));
+                const bool new_df_ok = !dflash_ || (df_len > 0 && ((df_len >= df_ring) || (eff_df_floor > 0)));
+                const bool can_keep_hdr = same_fmt && old_full && new_full && (old_df_ok == new_df_ok);
                 if (s.data.capacity() >= need) {
-                    dst          = &s;
-                    dst->data.sz = need;
+                    dst              = &s;
+                    dst->data.sz     = need;
+                    preserved_swa    = can_keep_hdr;
+                    preserved_df_swa = can_keep_hdr && old_df_ok && new_df_ok;
                 } else {
-                    ram_cache_used_bytes_ -= s.data.capacity();
-                    s.data.release();
+                    const size_t   old_cap      = s.data.capacity();
+                    const uint64_t used_without = ram_cache_used_bytes_ - old_cap;
+                    if (can_keep_hdr && (used_without + need <= ram_cache_cap_bytes_)) {
+                        const uint64_t free_after = ram_cache_cap_bytes_ - (used_without + need);
+                        const size_t   slack      = std::min<size_t>(
+                            {32ull << 20, static_cast<size_t>(free_after), static_cast<size_t>(ram_cache_cap_bytes_ / 32)});
+                        s.data.ensure(need, need + slack, swa_hdr_bytes);
+                        ram_cache_used_bytes_ = used_without + s.data.capacity();
+                        dst                   = &s;
+                        preserved_swa         = true;
+                        preserved_df_swa      = old_df_ok && new_df_ok;
+                    } else {
+                        ram_cache_used_bytes_ = used_without;
+                        s.data.release();
+                        s.kv_len       = 0;
+                        s.df_kv_len    = 0;
+                        s.swa_floor    = 0;
+                        s.df_swa_floor = 0;
+                        s.tokens.clear();
+                        s.spans.clear();
+                    }
                 }
                 break;
             }
@@ -972,11 +1725,8 @@ void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
     }
 
     if (dst == nullptr) {
-        // Reserve +32 MiB growth headroom when it fits so subsequent turns reuse faulted pages with 0 OS overhead
-        const size_t headroom  = (need + (32ull << 20) <= ram_cache_cap_bytes_) ? (32ull << 20) : 0;
-        const size_t alloc_cap = need + headroom;
-        evict_ram_cache_to(ram_cache_cap_bytes_ - alloc_cap, protect_id, reuse_id);
-        if (ram_cache_used_bytes_ + alloc_cap > ram_cache_cap_bytes_) {
+        // Evict only for required bytes (never evict a live session solely for growth headroom!), then add up to +32 MiB slack.
+        if (ram_cache_used_bytes_ + need > ram_cache_cap_bytes_) {
             evict_ram_cache_to(ram_cache_cap_bytes_ - need, protect_id, reuse_id);
             if (ram_cache_used_bytes_ + need > ram_cache_cap_bytes_) {
                 if (reuse_id != 0) {
@@ -987,7 +1737,10 @@ void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
                 return;
             }
         }
-        const size_t final_cap = (ram_cache_used_bytes_ + alloc_cap <= ram_cache_cap_bytes_) ? alloc_cap : need;
+        const uint64_t free_after = ram_cache_cap_bytes_ - (ram_cache_used_bytes_ + need);
+        const size_t   headroom   = std::min<size_t>(
+            {32ull << 20, static_cast<size_t>(free_after), static_cast<size_t>(ram_cache_cap_bytes_ / 32)});
+        const size_t final_cap = need + headroom;
         if (reuse_id != 0) {
             for (KvSnapshot& s : ram_cache_) {
                 if (s.id == reuse_id) {
@@ -1005,255 +1758,464 @@ void Engine::save_gpu_to_ram_cache(uint64_t protect_id) {
         ram_cache_used_bytes_ += dst->data.capacity();
     }
 
+    const bool full_swa  = (kv_len_ >= swa_ring_) || (eff_swa_floor > 0);
+    const size_t n_swa   = full_swa ? static_cast<size_t>(swa_ring_) : static_cast<size_t>(kv_len_);
+    const int swa_cnt    = full_swa ? std::min(swa_ring_, kv_len_ - eff_swa_floor) : kv_len_;
+    const int swa_s0     = (!full_swa || swa_cnt >= swa_ring_) ? 0 : (eff_swa_floor & (swa_ring_ - 1));
+    const int swa_c[2]   = {(!full_swa || swa_cnt >= swa_ring_) ? swa_cnt : std::min(swa_cnt, swa_ring_ - swa_s0),
+                            (!full_swa || swa_cnt >= swa_ring_) ? 0 : std::max(0, swa_cnt - (swa_ring_ - swa_s0))};
+    const int swa_pos[2] = {swa_s0, 0};
+
+    const bool   has_df   = (dflash_ != nullptr && df_len > 0);
+    const bool   full_df  = has_df && ((df_len >= df_ring) || (eff_df_floor > 0));
+    const size_t df_cells = has_df ? (full_df ? static_cast<size_t>(df_ring) : static_cast<size_t>(df_len)) : 0;
+    const int    df_cnt   = has_df ? (full_df ? std::min(df_ring, df_len - eff_df_floor) : df_len) : 0;
+    const int    df_s0    = (!full_df || df_cnt >= df_ring) ? 0 : (eff_df_floor & (df_ring - 1));
+    const int    df_c[2]  = {(!full_df || df_cnt >= df_ring) ? df_cnt : std::min(df_cnt, df_ring - df_s0),
+                             (!full_df || df_cnt >= df_ring) ? 0 : std::max(0, df_cnt - (df_ring - df_s0))};
+    const int    df_pos[2] = {df_s0, 0};
+
     dst->last_used = ++ram_lru_clock_;
     dst->kv_len    = kv_len_;
     dst->df_kv_len = df_len;
     dst->fp8       = use_fp8;
+    const int eff_old_swa_floor = std::max(old_swa_floor, std::max(0, old_kv_len - swa_ring_));
+    dst->swa_floor =
+        (preserved_swa && kv_len_ >= swa_ring_ && eff_swa_floor <= snap_lcp)
+            ? std::min(eff_swa_floor, std::max(eff_old_swa_floor, kv_len_ - swa_ring_))
+            : eff_swa_floor;
+    const int eff_old_df_floor = std::max(old_df_swa_floor, std::max(0, old_df_kv_len - df_ring));
+    dst->df_swa_floor =
+        has_df ? ((preserved_df_swa && df_len >= df_ring && eff_df_floor <= std::min(old_df_kv_len, snap_lcp))
+                      ? std::min(eff_df_floor, std::max(eff_old_df_floor, df_len - df_ring))
+                      : eff_df_floor)
+               : 0;
     dst->tokens.assign(cached_tokens_.begin(), cached_tokens_.begin() + kv_len_);
     dst->spans.clear();
     for (const ImageSpan& sp : cached_spans_) {
         if (sp.start + sp.count <= kv_len_) dst->spans.push_back(sp);
     }
 
-    const size_t n_swa = static_cast<size_t>(std::min(kv_len_, swa_ring_));
-    size_t       off   = 0;
+    size_t off_swa = 0;
+    size_t off_glb = swa_hdr_bytes;
+    size_t saved_b = 0;
 
     if (use_fp8) {
         const size_t row_elems = static_cast<size_t>(c_.kv_dim());
         const size_t row_blks  = row_elems / kKvBlock;
         for (Shard& s : shards_) {
             std::vector<Fp8DmaSlice> slices;
-            slices.reserve(s.kv.size() * 2 + 16);
-            for (const KvCache& kv : s.kv) {
-                const size_t cells = (kv.ring_cap == 0) ? static_cast<size_t>(kv_len_) : n_swa;
-                const size_t blks  = cells * row_blks;
-                const size_t qb    = blks * kKvBlock;
-                const size_t db    = blks * sizeof(__half);
-                slices.push_back({static_cast<__half*>(kv.k), dst->data.data() + off, dst->data.data() + off + qb, blks});
-                off += qb + db;
-                slices.push_back({static_cast<__half*>(kv.v), dst->data.data() + off, dst->data.data() + off + qb, blks});
-                off += qb + db;
-            }
-            if (&s == &shards_.back() && dflash_ && df_len > 0) {
-                const size_t df_cells = static_cast<size_t>(std::min(df_len, dflash_->ring_cap()));
-                const size_t df_elems = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
-                const size_t df_blks  = df_elems / kKvBlock;
-                const size_t qb       = df_blks * kKvBlock;
-                const size_t db       = df_blks * sizeof(__half);
-                for (const KvCache& dkv : dflash_->kv_caches()) {
-                    slices.push_back({static_cast<__half*>(dkv.k), dst->data.data() + off, dst->data.data() + off + qb, df_blks});
-                    off += qb + db;
-                    slices.push_back({static_cast<__half*>(dkv.v), dst->data.data() + off, dst->data.data() + off + qb, df_blks});
-                    off += qb + db;
+            slices.reserve(s.kv.size() * 4 + 20);
+            const size_t shard_swa_base = off_swa;
+            const size_t full_swa_blks  = n_swa * row_blks;
+            const size_t full_swa_qb    = full_swa_blks * kKvBlock;
+            const size_t full_swa_db    = full_swa_blks * sizeof(__half);
+            const size_t swa_tensor_b   = full_swa_qb + full_swa_db;
+            // Loop span 0 across all SWA tensors, then span 1 across all SWA tensors for uniform batch coalescing!
+            for (int sp = 0; sp < 2; ++sp) {
+                if (swa_c[sp] <= 0) continue;
+                const size_t st_slot   = static_cast<size_t>(swa_pos[sp]);
+                const size_t sp_blks   = static_cast<size_t>(swa_c[sp]) * row_blks;
+                const size_t slot_blks = st_slot * row_blks;
+                size_t       cur_off   = shard_swa_base;
+                for (const KvCache& kv : s.kv) {
+                    if (kv.ring_cap == 0) continue;
+                    uint8_t* bk = dst->data.data() + cur_off;
+                    slices.push_back({static_cast<__half*>(kv.k) + st_slot * row_elems, bk + slot_blks * kKvBlock,
+                                      bk + full_swa_qb + slot_blks * sizeof(__half), sp_blks});
+                    cur_off += swa_tensor_b;
+                    uint8_t* bv = dst->data.data() + cur_off;
+                    slices.push_back({static_cast<__half*>(kv.v) + st_slot * row_elems, bv + slot_blks * kKvBlock,
+                                      bv + full_swa_qb + slot_blks * sizeof(__half), sp_blks});
+                    cur_off += swa_tensor_b;
+                    saved_b += 2 * sp_blks * (kKvBlock + sizeof(__half));
                 }
             }
-            dma_d2h_fp8_slices(s, slices);
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap != 0) off_swa += 2 * swa_tensor_b;
+            }
+            if (&s == &shards_.back() && has_df) {
+                const size_t df_row_elems = dflash_->kv_cell_bytes() / sizeof(__half);
+                const size_t df_row_blks  = df_row_elems / kKvBlock;
+                const size_t full_df_blks = df_cells * df_row_blks;
+                const size_t full_df_qb   = full_df_blks * kKvBlock;
+                const size_t full_df_db   = full_df_blks * sizeof(__half);
+                const size_t df_tensor_b  = full_df_qb + full_df_db;
+                const size_t df_base      = off_swa;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (df_c[sp] <= 0) continue;
+                    const size_t st_slot   = static_cast<size_t>(df_pos[sp]);
+                    const size_t sp_blks   = static_cast<size_t>(df_c[sp]) * df_row_blks;
+                    const size_t slot_blks = st_slot * df_row_blks;
+                    size_t       cur_off   = df_base;
+                    for (const KvCache& dkv : dflash_->kv_caches()) {
+                        uint8_t* bk = dst->data.data() + cur_off;
+                        slices.push_back({static_cast<__half*>(dkv.k) + st_slot * df_row_elems,
+                                          bk + slot_blks * kKvBlock, bk + full_df_qb + slot_blks * sizeof(__half),
+                                          sp_blks});
+                        cur_off += df_tensor_b;
+                        uint8_t* bv = dst->data.data() + cur_off;
+                        slices.push_back({static_cast<__half*>(dkv.v) + st_slot * df_row_elems,
+                                          bv + slot_blks * kKvBlock, bv + full_df_qb + slot_blks * sizeof(__half),
+                                          sp_blks});
+                        cur_off += df_tensor_b;
+                        saved_b += 2 * sp_blks * (kKvBlock + sizeof(__half));
+                    }
+                }
+                off_swa += dflash_->kv_caches().size() * 2 * df_tensor_b;
+            }
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap != 0) continue;
+                const size_t blks = static_cast<size_t>(kv_len_) * row_blks;
+                const size_t qb   = blks * kKvBlock;
+                const size_t db   = blks * sizeof(__half);
+                slices.push_back(
+                    {static_cast<__half*>(kv.k), dst->data.data() + off_glb, dst->data.data() + off_glb + qb, blks});
+                off_glb += qb + db;
+                slices.push_back(
+                    {static_cast<__half*>(kv.v), dst->data.data() + off_glb, dst->data.data() + off_glb + qb, blks});
+                off_glb += qb + db;
+                saved_b += 2 * (qb + db);
+            }
+            dma_d2h_fp8_slices(s, slices, dst->data.is_pinned());
         }
     } else {
-        const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
-                                        : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
-        const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
-        auto push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, void* dev, uint8_t* host, size_t len) {
+        const size_t row_val_b  = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
+                                         : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
+        const size_t row_scl_b  = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
+        auto         push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, uint32_t aid, void* dev,
+                                     uint8_t* host, size_t len) {
             if (len == 0) return;
-            if (out.size() > arena_start &&
+            if (out.size() > arena_start && out.back().arena_id == aid &&
                 static_cast<uint8_t*>(out.back().dev) + out.back().len == static_cast<uint8_t*>(dev) &&
                 out.back().host + out.back().len == host) {
                 out.back().len += len;
             } else {
-                out.push_back({dev, host, len});
+                out.push_back({dev, host, len, aid});
             }
         };
         for (Shard& s : shards_) {
             std::vector<DmaSlice> slices;
-            slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
-            // Coalesce contiguous SWA rings strictly within each single SWA cudaMalloc arena!
-            const size_t swa_v_start = slices.size();
+            slices.reserve(s.kv.size() * (kv_q8_ ? 8 : 4) + 20);
+            size_t n_swa_l = 0;
             for (const KvCache& kv : s.kv) {
-                if (kv.ring_cap == 0) continue;
-                const size_t vb = n_swa * row_val_b;
-                push_arena(slices, swa_v_start, kv.k, dst->data.data() + off, vb);
-                off += vb;
-                push_arena(slices, swa_v_start, kv.v, dst->data.data() + off, vb);
-                off += vb;
+                if (kv.ring_cap != 0) ++n_swa_l;
             }
-            if (kv_q8_) {
-                const size_t swa_s_start = slices.size();
+            const size_t swa_val_base = off_swa;
+            const size_t full_vb      = n_swa * row_val_b;
+            for (int sp = 0; sp < 2; ++sp) {
+                if (swa_c[sp] <= 0) continue;
+                const size_t st_b      = static_cast<size_t>(swa_pos[sp]) * row_val_b;
+                const size_t sp_b      = static_cast<size_t>(swa_c[sp]) * row_val_b;
+                const size_t arena_beg = slices.size();
+                size_t       cur_off   = swa_val_base;
                 for (const KvCache& kv : s.kv) {
                     if (kv.ring_cap == 0) continue;
-                    const size_t sb = n_swa * row_scl_b;
-                    push_arena(slices, swa_s_start, kv.ks, dst->data.data() + off, sb);
-                    off += sb;
-                    push_arena(slices, swa_s_start, kv.vs, dst->data.data() + off, sb);
-                    off += sb;
+                    push_arena(slices, arena_beg, 1u, static_cast<uint8_t*>(kv.k) + st_b,
+                               dst->data.data() + cur_off + st_b, sp_b);
+                    cur_off += full_vb;
+                    push_arena(slices, arena_beg, 1u, static_cast<uint8_t*>(kv.v) + st_b,
+                               dst->data.data() + cur_off + st_b, sp_b);
+                    cur_off += full_vb;
+                    saved_b += 2 * sp_b;
                 }
             }
-            // Global layers each live in their own cudaMalloc allocation (never merge across distinct cudaMallocs!)
+            off_swa += 2 * n_swa_l * full_vb;
+            if (kv_q8_) {
+                const size_t swa_scl_base = off_swa;
+                const size_t full_sb      = n_swa * row_scl_b;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (swa_c[sp] <= 0) continue;
+                    const size_t st_b      = static_cast<size_t>(swa_pos[sp]) * row_scl_b;
+                    const size_t sp_b      = static_cast<size_t>(swa_c[sp]) * row_scl_b;
+                    const size_t arena_beg = slices.size();
+                    size_t       cur_off   = swa_scl_base;
+                    for (const KvCache& kv : s.kv) {
+                        if (kv.ring_cap == 0) continue;
+                        push_arena(slices, arena_beg, 2u, reinterpret_cast<uint8_t*>(kv.ks) + st_b,
+                                   dst->data.data() + cur_off + st_b, sp_b);
+                        cur_off += full_sb;
+                        push_arena(slices, arena_beg, 2u, reinterpret_cast<uint8_t*>(kv.vs) + st_b,
+                                   dst->data.data() + cur_off + st_b, sp_b);
+                        cur_off += full_sb;
+                        saved_b += 2 * sp_b;
+                    }
+                }
+                off_swa += 2 * n_swa_l * full_sb;
+            }
+            if (&s == &shards_.back() && has_df) {
+                const size_t df_row_b  = dflash_->kv_cell_bytes();
+                const size_t full_dfb  = df_cells * df_row_b;
+                const size_t df_base   = off_swa;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (df_c[sp] <= 0) continue;
+                    const size_t st_b      = static_cast<size_t>(df_pos[sp]) * df_row_b;
+                    const size_t sp_b      = static_cast<size_t>(df_c[sp]) * df_row_b;
+                    const size_t arena_beg = slices.size();
+                    size_t       cur_off   = df_base;
+                    for (const KvCache& dkv : dflash_->kv_caches()) {
+                        push_arena(slices, arena_beg, 3u, static_cast<uint8_t*>(dkv.k) + st_b,
+                                   dst->data.data() + cur_off + st_b, sp_b);
+                        cur_off += full_dfb;
+                        push_arena(slices, arena_beg, 3u, static_cast<uint8_t*>(dkv.v) + st_b,
+                                   dst->data.data() + cur_off + st_b, sp_b);
+                        cur_off += full_dfb;
+                        saved_b += 2 * sp_b;
+                    }
+                }
+                off_swa += dflash_->kv_caches().size() * 2 * full_dfb;
+            }
             for (const KvCache& kv : s.kv) {
                 if (kv.ring_cap != 0) continue;
                 const size_t vb = static_cast<size_t>(kv_len_) * row_val_b;
-                if (vb > 0) slices.push_back({kv.k, dst->data.data() + off, vb});
-                off += vb;
-                if (vb > 0) slices.push_back({kv.v, dst->data.data() + off, vb});
-                off += vb;
+                if (vb > 0) slices.push_back({kv.k, dst->data.data() + off_glb, vb});
+                off_glb += vb;
+                if (vb > 0) slices.push_back({kv.v, dst->data.data() + off_glb, vb});
+                off_glb += vb;
+                saved_b += 2 * vb;
                 if (kv_q8_) {
                     const size_t sb = static_cast<size_t>(kv_len_) * row_scl_b;
-                    if (sb > 0) slices.push_back({kv.ks, dst->data.data() + off, sb});
-                    off += sb;
-                    if (sb > 0) slices.push_back({kv.vs, dst->data.data() + off, sb});
-                    off += sb;
+                    if (sb > 0) slices.push_back({kv.ks, dst->data.data() + off_glb, sb});
+                    off_glb += sb;
+                    if (sb > 0) slices.push_back({kv.vs, dst->data.data() + off_glb, sb});
+                    off_glb += sb;
+                    saved_b += 2 * sb;
                 }
             }
-            // Coalesce contiguous DFlash-2 SWA rings strictly within DFlash-2's single kv_pool arena!
-            if (&s == &shards_.back() && dflash_ && df_len > 0) {
-                const size_t df_start = slices.size();
-                const size_t df_cells = static_cast<size_t>(std::min(df_len, dflash_->ring_cap()));
-                const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
-                for (const KvCache& dkv : dflash_->kv_caches()) {
-                    push_arena(slices, df_start, dkv.k, dst->data.data() + off, df_b);
-                    off += df_b;
-                    push_arena(slices, df_start, dkv.v, dst->data.data() + off, df_b);
-                    off += df_b;
-                }
-            }
-            dma_d2h_slices(s, slices);
+            dma_d2h_slices(s, slices, dst->data.is_pinned());
         }
     }
     CUDA_CHECK(cudaSetDevice(shards_.back().device));
     ++ram_cache_saves_;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr,
-                 "[kv-ram%s] saved snap#%llu (%d tok, %.1f MiB in %.1f ms = %.1f GB/s | pool: %zu sessions, %.2f/%.2f GiB)\n",
-                 use_fp8 ? "-fp8" : "", static_cast<unsigned long long>(dst->id), kv_len_, need / (1024.0 * 1024.0), ms,
-                 ms > 0.0 ? (need / 1e9) / (ms / 1e3) : 0.0, ram_cache_.size(), ram_cache_used_bytes_ / kGiB,
-                 ram_cache_cap_bytes_ / kGiB);
+    std::fprintf(
+        stderr,
+        "[kv-ram%s] saved snap#%llu (%d tok, %.1f MiB in %.1f ms = %.1f GB/s | pool: %zu sessions, %.2f/%.2f GiB)\n",
+        use_fp8 ? "-fp8" : "", static_cast<unsigned long long>(dst->id), kv_len_, saved_b / (1024.0 * 1024.0), ms,
+        ms > 0.0 ? (saved_b / 1e9) / (ms / 1e3) : 0.0, ram_cache_.size(), ram_cache_used_bytes_ / kGiB,
+        ram_cache_cap_bytes_ / kGiB);
 }
 
 void Engine::restore_ram_snapshot(const KvSnapshot& snap, int restore_len) {
-    const auto   t0     = std::chrono::steady_clock::now();
-    const size_t n_swa  = static_cast<size_t>(std::min(snap.kv_len, swa_ring_));
-    size_t       off    = 0;
-    size_t       copied = 0;
+    const auto t0            = std::chrono::steady_clock::now();
+    size_t     swa_hdr_bytes = 0;
+    (void)snapshot_bytes(snap.kv_len, snap.df_kv_len, snap.fp8, snap.swa_floor, snap.df_swa_floor, &swa_hdr_bytes);
+
+    const bool   full_swa      = (snap.kv_len >= swa_ring_) || (snap.swa_floor > 0);
+    const size_t n_swa         = full_swa ? static_cast<size_t>(swa_ring_) : static_cast<size_t>(snap.kv_len);
+    const bool   partial_swa   = full_swa && (restore_len >= swa_ring_ || snap.swa_floor > 0);
+    const int    swa_win       = partial_swa ? std::min(restore_len, static_cast<int>(c_.n_swa)) : restore_len;
+    const int    swa_start_pos = partial_swa ? (restore_len - swa_win) : 0;
+    const int    swa_s0        = (!partial_swa || swa_win >= swa_ring_) ? 0 : (swa_start_pos & (swa_ring_ - 1));
+    const int    swa_c[2]      = {(!partial_swa || swa_win >= swa_ring_) ? swa_win : std::min(swa_win, swa_ring_ - swa_s0),
+                                  (!partial_swa || swa_win >= swa_ring_) ? 0 : std::max(0, swa_win - (swa_ring_ - swa_s0))};
+    const int    swa_pos[2]    = {swa_s0, 0};
+
+    const bool   has_df_snap   = (dflash_ != nullptr && snap.df_kv_len > 0);
+    const int    df_ring       = dflash_ ? dflash_->ring_cap() : 0;
+    const int    df_swa        = dflash_ ? static_cast<int>(dflash_->config().n_swa) : 0;
+    const bool   full_df       = has_df_snap && ((snap.df_kv_len >= df_ring) || (snap.df_swa_floor > 0));
+    const size_t df_cells      = has_df_snap ? (full_df ? static_cast<size_t>(df_ring) : static_cast<size_t>(snap.df_kv_len)) : 0;
+    const bool   partial_df    = full_df && (restore_len >= df_ring || snap.df_swa_floor > 0);
+    const int    df_win        = partial_df ? std::min(restore_len, df_swa) : restore_len;
+    const int    df_start_pos  = partial_df ? (restore_len - df_win) : 0;
+    const bool   df_valid      = has_df_snap && (snap.df_kv_len >= restore_len) &&
+                               ((snap.df_kv_len - restore_len) <= (df_ring - df_swa)) &&
+                               (df_start_pos >= snap.df_swa_floor);
+    const int    df_s0         = (!partial_df || df_win >= df_ring) ? 0 : (df_start_pos & (df_ring - 1));
+    const int    df_c[2]       = {df_valid ? ((!partial_df || df_win >= df_ring) ? df_win : std::min(df_win, df_ring - df_s0)) : 0,
+                                  df_valid ? ((!partial_df || df_win >= df_ring) ? 0 : std::max(0, df_win - (df_ring - df_s0))) : 0};
+    const int    df_pos[2]     = {df_s0, 0};
+
+    size_t off_swa = 0;
+    size_t off_glb = swa_hdr_bytes;
+    size_t copied  = 0;
 
     if (snap.fp8) {
-        const size_t row_blks = static_cast<size_t>(c_.kv_dim()) / kKvBlock;
+        const size_t row_elems = static_cast<size_t>(c_.kv_dim());
+        const size_t row_blks  = row_elems / kKvBlock;
         for (Shard& s : shards_) {
             std::vector<Fp8DmaSlice> slices;
-            slices.reserve(s.kv.size() * 2 + 16);
+            slices.reserve(s.kv.size() * 4 + 20);
+            const size_t shard_swa_base = off_swa;
+            const size_t full_swa_blks  = n_swa * row_blks;
+            const size_t full_swa_qb    = full_swa_blks * kKvBlock;
+            const size_t full_swa_db    = full_swa_blks * sizeof(__half);
+            const size_t swa_tensor_b   = full_swa_qb + full_swa_db;
+            for (int sp = 0; sp < 2; ++sp) {
+                if (swa_c[sp] <= 0) continue;
+                const size_t st_slot   = static_cast<size_t>(swa_pos[sp]);
+                const size_t sp_blks   = static_cast<size_t>(swa_c[sp]) * row_blks;
+                const size_t slot_blks = st_slot * row_blks;
+                size_t       cur_off   = shard_swa_base;
+                for (const KvCache& kv : s.kv) {
+                    if (kv.ring_cap == 0) continue;
+                    uint8_t* bk = const_cast<uint8_t*>(snap.data.data() + cur_off);
+                    slices.push_back({static_cast<__half*>(kv.k) + st_slot * row_elems, bk + slot_blks * kKvBlock,
+                                      bk + full_swa_qb + slot_blks * sizeof(__half), sp_blks});
+                    cur_off += swa_tensor_b;
+                    uint8_t* bv = const_cast<uint8_t*>(snap.data.data() + cur_off);
+                    slices.push_back({static_cast<__half*>(kv.v) + st_slot * row_elems, bv + slot_blks * kKvBlock,
+                                      bv + full_swa_qb + slot_blks * sizeof(__half), sp_blks});
+                    cur_off += swa_tensor_b;
+                    copied += 2 * sp_blks * (kKvBlock + sizeof(__half));
+                }
+            }
             for (const KvCache& kv : s.kv) {
-                if (kv.ring_cap == 0) {
-                    const size_t full_blks = static_cast<size_t>(snap.kv_len) * row_blks;
-                    const size_t use_blks  = static_cast<size_t>(restore_len) * row_blks;
-                    const size_t full_qb   = full_blks * kKvBlock;
-                    const size_t full_db   = full_blks * sizeof(__half);
-                    uint8_t*     base_k    = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(kv.k), base_k, base_k + full_qb, use_blks});
-                    off += full_qb + full_db;
-                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(kv.v), base_v, base_v + full_qb, use_blks});
-                    off += full_qb + full_db;
-                    copied += 2 * use_blks * (kKvBlock + sizeof(__half));
-                } else {
-                    const size_t blks   = n_swa * row_blks;
-                    const size_t qb     = blks * kKvBlock;
-                    const size_t db     = blks * sizeof(__half);
-                    uint8_t*     base_k = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(kv.k), base_k, base_k + qb, blks});
-                    off += qb + db;
-                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(kv.v), base_v, base_v + qb, blks});
-                    off += qb + db;
-                    copied += 2 * (qb + db);
-                }
+                if (kv.ring_cap != 0) off_swa += 2 * swa_tensor_b;
             }
-            if (&s == &shards_.back() && dflash_ && snap.df_kv_len > 0) {
-                const size_t df_cells = static_cast<size_t>(std::min(snap.df_kv_len, dflash_->ring_cap()));
-                const size_t df_elems = df_cells * (dflash_->kv_cell_bytes() / sizeof(__half));
-                const size_t df_blks  = df_elems / kKvBlock;
-                const size_t qb       = df_blks * kKvBlock;
-                const size_t db       = df_blks * sizeof(__half);
-                for (const KvCache& dkv : dflash_->kv_caches()) {
-                    uint8_t* base_k = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(dkv.k), base_k, base_k + qb, df_blks});
-                    off += qb + db;
-                    uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off);
-                    slices.push_back({static_cast<__half*>(dkv.v), base_v, base_v + qb, df_blks});
-                    off += qb + db;
-                    copied += 2 * (qb + db);
+            if (&s == &shards_.back() && has_df_snap) {
+                const size_t df_row_elems = dflash_->kv_cell_bytes() / sizeof(__half);
+                const size_t df_row_blks  = df_row_elems / kKvBlock;
+                const size_t full_df_blks = df_cells * df_row_blks;
+                const size_t full_df_qb   = full_df_blks * kKvBlock;
+                const size_t full_df_db   = full_df_blks * sizeof(__half);
+                const size_t df_tensor_b  = full_df_qb + full_df_db;
+                const size_t df_base      = off_swa;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (df_c[sp] <= 0) continue;
+                    const size_t st_slot   = static_cast<size_t>(df_pos[sp]);
+                    const size_t sp_blks   = static_cast<size_t>(df_c[sp]) * df_row_blks;
+                    const size_t slot_blks = st_slot * df_row_blks;
+                    size_t       cur_off   = df_base;
+                    for (const KvCache& dkv : dflash_->kv_caches()) {
+                        uint8_t* bk = const_cast<uint8_t*>(snap.data.data() + cur_off);
+                        slices.push_back({static_cast<__half*>(dkv.k) + st_slot * df_row_elems,
+                                          bk + slot_blks * kKvBlock, bk + full_df_qb + slot_blks * sizeof(__half),
+                                          sp_blks});
+                        cur_off += df_tensor_b;
+                        uint8_t* bv = const_cast<uint8_t*>(snap.data.data() + cur_off);
+                        slices.push_back({static_cast<__half*>(dkv.v) + st_slot * df_row_elems,
+                                          bv + slot_blks * kKvBlock, bv + full_df_qb + slot_blks * sizeof(__half),
+                                          sp_blks});
+                        cur_off += df_tensor_b;
+                        copied += 2 * sp_blks * (kKvBlock + sizeof(__half));
+                    }
                 }
+                off_swa += dflash_->kv_caches().size() * 2 * df_tensor_b;
             }
-            dma_h2d_fp8_slices(s, slices);
+            for (const KvCache& kv : s.kv) {
+                if (kv.ring_cap != 0) continue;
+                const size_t full_blks = static_cast<size_t>(snap.kv_len) * row_blks;
+                const size_t use_blks  = static_cast<size_t>(restore_len) * row_blks;
+                const size_t full_qb   = full_blks * kKvBlock;
+                const size_t full_db   = full_blks * sizeof(__half);
+                uint8_t*     base_k    = const_cast<uint8_t*>(snap.data.data() + off_glb);
+                slices.push_back({static_cast<__half*>(kv.k), base_k, base_k + full_qb, use_blks});
+                off_glb += full_qb + full_db;
+                uint8_t* base_v = const_cast<uint8_t*>(snap.data.data() + off_glb);
+                slices.push_back({static_cast<__half*>(kv.v), base_v, base_v + full_qb, use_blks});
+                off_glb += full_qb + full_db;
+                copied += 2 * use_blks * (kKvBlock + sizeof(__half));
+            }
+            dma_h2d_fp8_slices(s, slices, snap.data.is_pinned());
         }
     } else {
-        const size_t row_val_b = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
-                                        : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
-        const size_t row_scl_b = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
-        auto push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, void* dev, uint8_t* host, size_t len) {
+        const size_t row_val_b  = kv_q8_ ? static_cast<size_t>(c_.kv_dim())
+                                         : static_cast<size_t>(c_.kv_dim()) * sizeof(__half);
+        const size_t row_scl_b  = kv_q8_ ? (static_cast<size_t>(c_.kv_dim()) / kKvBlock) * sizeof(__half) : 0;
+        auto         push_arena = [](std::vector<DmaSlice>& out, size_t arena_start, uint32_t aid, void* dev,
+                                     uint8_t* host, size_t len) {
             if (len == 0) return;
-            if (out.size() > arena_start &&
+            if (out.size() > arena_start && out.back().arena_id == aid &&
                 static_cast<uint8_t*>(out.back().dev) + out.back().len == static_cast<uint8_t*>(dev) &&
                 out.back().host + out.back().len == host) {
                 out.back().len += len;
             } else {
-                out.push_back({dev, host, len});
+                out.push_back({dev, host, len, aid});
             }
         };
         for (Shard& s : shards_) {
             std::vector<DmaSlice> slices;
-            slices.reserve(s.kv.size() * (kv_q8_ ? 4 : 2) + 16);
-            const size_t swa_v_start = slices.size();
+            slices.reserve(s.kv.size() * (kv_q8_ ? 8 : 4) + 20);
+            size_t n_swa_l = 0;
             for (const KvCache& kv : s.kv) {
-                if (kv.ring_cap == 0) continue;
-                const size_t vb = n_swa * row_val_b;
-                push_arena(slices, swa_v_start, kv.k, const_cast<uint8_t*>(snap.data.data() + off), vb);
-                off += vb;
-                push_arena(slices, swa_v_start, kv.v, const_cast<uint8_t*>(snap.data.data() + off), vb);
-                off += vb;
-                copied += 2 * vb;
+                if (kv.ring_cap != 0) ++n_swa_l;
             }
-            if (kv_q8_) {
-                const size_t swa_s_start = slices.size();
+            const size_t swa_val_base = off_swa;
+            const size_t full_vb      = n_swa * row_val_b;
+            for (int sp = 0; sp < 2; ++sp) {
+                if (swa_c[sp] <= 0) continue;
+                const size_t st_b      = static_cast<size_t>(swa_pos[sp]) * row_val_b;
+                const size_t sp_b      = static_cast<size_t>(swa_c[sp]) * row_val_b;
+                const size_t arena_beg = slices.size();
+                size_t       cur_off   = swa_val_base;
                 for (const KvCache& kv : s.kv) {
                     if (kv.ring_cap == 0) continue;
-                    const size_t sb = n_swa * row_scl_b;
-                    push_arena(slices, swa_s_start, kv.ks, const_cast<uint8_t*>(snap.data.data() + off), sb);
-                    off += sb;
-                    push_arena(slices, swa_s_start, kv.vs, const_cast<uint8_t*>(snap.data.data() + off), sb);
-                    off += sb;
-                    copied += 2 * sb;
+                    push_arena(slices, arena_beg, 1u, static_cast<uint8_t*>(kv.k) + st_b,
+                               const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                    cur_off += full_vb;
+                    push_arena(slices, arena_beg, 1u, static_cast<uint8_t*>(kv.v) + st_b,
+                               const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                    cur_off += full_vb;
+                    copied += 2 * sp_b;
                 }
+            }
+            off_swa += 2 * n_swa_l * full_vb;
+            if (kv_q8_) {
+                const size_t swa_scl_base = off_swa;
+                const size_t full_sb      = n_swa * row_scl_b;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (swa_c[sp] <= 0) continue;
+                    const size_t st_b      = static_cast<size_t>(swa_pos[sp]) * row_scl_b;
+                    const size_t sp_b      = static_cast<size_t>(swa_c[sp]) * row_scl_b;
+                    const size_t arena_beg = slices.size();
+                    size_t       cur_off   = swa_scl_base;
+                    for (const KvCache& kv : s.kv) {
+                        if (kv.ring_cap == 0) continue;
+                        push_arena(slices, arena_beg, 2u, reinterpret_cast<uint8_t*>(kv.ks) + st_b,
+                                   const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                        cur_off += full_sb;
+                        push_arena(slices, arena_beg, 2u, reinterpret_cast<uint8_t*>(kv.vs) + st_b,
+                                   const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                        cur_off += full_sb;
+                        copied += 2 * sp_b;
+                    }
+                }
+                off_swa += 2 * n_swa_l * full_sb;
+            }
+            if (&s == &shards_.back() && has_df_snap) {
+                const size_t df_row_b = dflash_->kv_cell_bytes();
+                const size_t full_dfb = df_cells * df_row_b;
+                const size_t df_base  = off_swa;
+                for (int sp = 0; sp < 2; ++sp) {
+                    if (df_c[sp] <= 0) continue;
+                    const size_t st_b      = static_cast<size_t>(df_pos[sp]) * df_row_b;
+                    const size_t sp_b      = static_cast<size_t>(df_c[sp]) * df_row_b;
+                    const size_t arena_beg = slices.size();
+                    size_t       cur_off   = df_base;
+                    for (const KvCache& dkv : dflash_->kv_caches()) {
+                        push_arena(slices, arena_beg, 3u, static_cast<uint8_t*>(dkv.k) + st_b,
+                                   const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                        cur_off += full_dfb;
+                        push_arena(slices, arena_beg, 3u, static_cast<uint8_t*>(dkv.v) + st_b,
+                                   const_cast<uint8_t*>(snap.data.data() + cur_off + st_b), sp_b);
+                        cur_off += full_dfb;
+                        copied += 2 * sp_b;
+                    }
+                }
+                off_swa += dflash_->kv_caches().size() * 2 * full_dfb;
             }
             for (const KvCache& kv : s.kv) {
                 if (kv.ring_cap != 0) continue;
                 const size_t full_vb = static_cast<size_t>(snap.kv_len) * row_val_b;
                 const size_t use_vb  = static_cast<size_t>(restore_len) * row_val_b;
-                if (use_vb > 0) slices.push_back({kv.k, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
-                off += full_vb;
-                if (use_vb > 0) slices.push_back({kv.v, const_cast<uint8_t*>(snap.data.data() + off), use_vb});
-                off += full_vb;
+                if (use_vb > 0) slices.push_back({kv.k, const_cast<uint8_t*>(snap.data.data() + off_glb), use_vb});
+                off_glb += full_vb;
+                if (use_vb > 0) slices.push_back({kv.v, const_cast<uint8_t*>(snap.data.data() + off_glb), use_vb});
+                off_glb += full_vb;
                 copied += 2 * use_vb;
                 if (kv_q8_) {
                     const size_t full_sb = static_cast<size_t>(snap.kv_len) * row_scl_b;
                     const size_t use_sb  = static_cast<size_t>(restore_len) * row_scl_b;
-                    if (use_sb > 0) slices.push_back({kv.ks, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
-                    off += full_sb;
-                    if (use_sb > 0) slices.push_back({kv.vs, const_cast<uint8_t*>(snap.data.data() + off), use_sb});
-                    off += full_sb;
+                    if (use_sb > 0) slices.push_back({kv.ks, const_cast<uint8_t*>(snap.data.data() + off_glb), use_sb});
+                    off_glb += full_sb;
+                    if (use_sb > 0) slices.push_back({kv.vs, const_cast<uint8_t*>(snap.data.data() + off_glb), use_sb});
+                    off_glb += full_sb;
                     copied += 2 * use_sb;
                 }
             }
-            if (&s == &shards_.back() && dflash_ && snap.df_kv_len > 0) {
-                const size_t df_start = slices.size();
-                const size_t df_cells = static_cast<size_t>(std::min(snap.df_kv_len, dflash_->ring_cap()));
-                const size_t df_b     = df_cells * dflash_->kv_cell_bytes();
-                for (const KvCache& dkv : dflash_->kv_caches()) {
-                    push_arena(slices, df_start, dkv.k, const_cast<uint8_t*>(snap.data.data() + off), df_b);
-                    off += df_b;
-                    push_arena(slices, df_start, dkv.v, const_cast<uint8_t*>(snap.data.data() + off), df_b);
-                    off += df_b;
-                    copied += 2 * df_b;
-                }
-            }
-            dma_h2d_slices(s, slices);
+            dma_h2d_slices(s, slices, snap.data.is_pinned());
         }
     }
     CUDA_CHECK(cudaSetDevice(shards_.back().device));
@@ -1263,19 +2225,20 @@ void Engine::restore_ram_snapshot(const KvSnapshot& snap, int restore_len) {
     for (const ImageSpan& sp : snap.spans) {
         if (sp.start + sp.count <= restore_len) cached_spans_.push_back(sp);
     }
-    kv_len_ = restore_len;
+    kv_len_        = restore_len;
+    gpu_swa_floor_ = swa_start_pos;
     if (dflash_) {
-        const int dflash_swa = static_cast<int>(dflash_->config().n_swa);
-        if (snap.df_kv_len >= restore_len && (snap.df_kv_len - restore_len) <= (dflash_->ring_cap() - dflash_swa)) {
+        if (df_valid) {
             dflash_->set_kv_len(restore_len);
+            gpu_df_swa_floor_ = df_start_pos;
         } else {
             dflash_->reset();
+            gpu_df_swa_floor_ = 0;
         }
     }
     ++ram_cache_hits_;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr,
-                 "[kv-ram%s] restored snap#%llu (%d/%d tok, %.1f MiB in %.1f ms = %.1f GB/s)\n",
+    std::fprintf(stderr, "[kv-ram%s] restored snap#%llu (%d/%d tok, %.1f MiB in %.1f ms = %.1f GB/s)\n",
                  snap.fp8 ? "-fp8" : "", static_cast<unsigned long long>(snap.id), restore_len, snap.kv_len,
                  copied / (1024.0 * 1024.0), ms, ms > 0.0 ? (copied / 1e9) / (ms / 1e3) : 0.0);
 }
@@ -1303,7 +2266,8 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         }
 
         // 1. Pre-attention RMSNorm + q8 quantize (skip unused FP32 b.xn write when Q/K/V/Gate are quantized and !dump)
-        const bool need_xn_f32 = dump != nullptr || L.attn_q.type == GGML_TYPE_F32 || L.attn_q.type == GGML_TYPE_BF16;
+        const bool need_xn_f32 = dump != nullptr || !q8_dot_type(L.attn_q.type) || !q8_dot_type(L.attn_k.type) ||
+                                 !q8_dot_type(L.attn_v.type) || !q8_dot_type(L.attn_gate.type);
         rms_norm(b.h, reinterpret_cast<const float*>(L.attn_norm.data), need_xn_f32 ? b.xn : nullptr, T, E,
                  c_.rms_norm_eps, s.stream, b.xn_q8.q, b.xn_q8.ds);
         if (dump && dump->wants("attn_norm" + sfx)) dump->add("attn_norm" + sfx, b.xn, {E}, s.stream, T);
@@ -1315,9 +2279,9 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         L.attn_v.type == GGML_TYPE_Q4_K && L.attn_gate.type == GGML_TYPE_Q4_K &&
         (L.attn_q.rows() % 128 == 0) && (L.attn_k.rows() % 128 == 0) && (L.attn_v.rows() % 128 == 0) &&
         (L.attn_gate.rows() % 128 == 0)) {
-        if (T == 1) {
+        if (T == 1 && (E % 64 == 0)) {
             matvec_qkvg_q4k_t1(L.attn_q, L.attn_k, L.attn_v, L.attn_gate, b.xn_q8, b.q, b.k, b.v, b.gate, s.stream);
-        } else if (T > kMaxMatvecT) {
+        } else if (T > kMaxMatvecT && (E % 256 == 0)) {
             matmul_qkvg_q4k(L.attn_q, L.attn_k, L.attn_v, L.attn_gate, b.xn_q8, T, b.q, b.k, b.v, b.gate, s.stream);
         } else {
             s.gemm->run(L.attn_q, x_act, T, b.q);
@@ -1349,13 +2313,18 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
 
     // 4. SDPA + Attention Output Gate + q8 quantize
     if (T == 1 && !dump) {
-        attention_decode(b.q, b.gate, kv, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc, s.attn_scratch,
-                         b.attn_out, b.attn_q8.q, b.attn_q8.ds, s.stream);
+        const bool need_ao_f32 = L.attn_output.type == GGML_TYPE_F32 || L.attn_output.type == GGML_TYPE_BF16;
+        run_attn_decode_auto(b.q, b.gate, kv, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc, s.attn_scratch,
+                             need_ao_f32, b.attn_out, b.attn_q8.q, b.attn_q8.ds, s.stream);
     } else if (T > 1 && !dump && host_pos == -2) {
         const bool need_ao_f32 = L.attn_output.type == GGML_TYPE_F32 || L.attn_output.type == GGML_TYPE_BF16;
         attention_prefill_gated_graph(b.q, b.gate, kv, T, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc,
                                       s.attn_scratch, need_ao_f32 ? b.attn_out : nullptr, b.attn_q8.q, b.attn_q8.ds,
                                       s.stream);
+    } else if (T > 1 && !dump) {
+        const bool need_ao_f32 = L.attn_output.type == GGML_TYPE_F32 || L.attn_output.type == GGML_TYPE_BF16;
+        run_attn_prefill_auto(b.q, kv, T, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc, need_ao_f32,
+                              b.attn_out, b.gate, b.attn_q8.q, b.attn_q8.ds, s.stream, host_pos, s.attn_scratch);
     } else {
         if (T == 1) {
             attention_decode(b.q, nullptr, kv, NH, NHK, HD, s.d_pos, static_cast<int>(c_.n_swa), kq_sc, s.attn_scratch,
@@ -1375,7 +2344,7 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
         size_t       ao_stride   = 0;
         const int    ao_sk       = s.gemm->run_splitk(L.attn_output, Act{b.attn_out, b.attn_q8, nullptr}, T, b.proj_out,
                                                       &ao_src, &ao_stride);
-        const bool   need_fxn_f32 = L.ffn_gate.type == GGML_TYPE_F32 || L.ffn_gate.type == GGML_TYPE_BF16;
+        const bool   need_fxn_f32 = !q8_dot_type(L.ffn_gate.type) || !q8_dot_type(L.ffn_up.type);
         post_norm_add_pre_norm_q8(ao_src, reinterpret_cast<const float*>(L.attn_post_norm.data), b.h,
                                   reinterpret_cast<const float*>(L.ffn_norm.data), need_fxn_f32 ? b.xn : nullptr, T, E,
                                   c_.post_norm_eps, c_.rms_norm_eps, b.xn_q8.q, b.xn_q8.ds, s.stream, ao_sk, ao_stride);
@@ -1394,9 +2363,9 @@ void Engine::run_layer(Shard& s, uint32_t il, Buffers& b, int T, Dumper* dump, i
     if (T == 1 && !dump && L.ffn_gate.type == L.ffn_up.type &&
         (L.ffn_gate.type == GGML_TYPE_Q6_K || L.ffn_gate.type == GGML_TYPE_Q8_0 || L.ffn_gate.type == GGML_TYPE_Q4_K)) {
         matvec_gate_up_swiglu_q8(L.ffn_gate, L.ffn_up, b.xn_q8, b.ffn_q8, s.stream, b.ffn_mid);
-    } else if (T > kMaxMatvecT && T <= 32 && !dump && L.ffn_gate.type == GGML_TYPE_Q4_K &&
-               L.ffn_up.type == GGML_TYPE_Q4_K && (L.ffn_gate.rows() % 32 == 0) &&
-               L.ffn_down.type != GGML_TYPE_F32 && L.ffn_down.type != GGML_TYPE_BF16) {
+    } else if (T > kMaxMatvecT && !dump && (E % 256 == 0) && L.ffn_gate.type == GGML_TYPE_Q4_K &&
+               L.ffn_up.type == GGML_TYPE_Q4_K && (L.ffn_gate.rows() % (T > 32 ? 64 : 32) == 0) &&
+               q8_dot_type(L.ffn_down.type)) {
         matmul_gate_up_swiglu_q4k(L.ffn_gate, L.ffn_up, b.xn_q8, T, b.ffn_q8, s.stream);
     } else {
         s.gemm->run(L.ffn_gate, x_act, T, b.ffn_gate);
@@ -1454,7 +2423,8 @@ void Engine::run_shard_layers(Shard& s, Buffers& b, int T, Dumper* dump, int hos
         if (has_next) {
             const LayerWeights& Lnext = weights_->layers[il + 1];
             np                        = &Lnext.attn_norm;
-            nf32 = (Lnext.attn_q.type == GGML_TYPE_F32 || Lnext.attn_q.type == GGML_TYPE_BF16);
+            nf32                      = !q8_dot_type(Lnext.attn_q.type) || !q8_dot_type(Lnext.attn_k.type) ||
+                   !q8_dot_type(Lnext.attn_v.type) || !q8_dot_type(Lnext.attn_gate.type);
             ntap = (tap_feats != nullptr && (il + 1) < 64) ? static_cast<int>(tap_slot_[il + 1]) : -1;
         } else if (final_pre_norm != nullptr) {
             np   = final_pre_norm;
@@ -1576,7 +2546,7 @@ int Engine::prefill(std::span<const int32_t> tokens, Dumper* dump, bool all_logi
     const std::vector<ImageSpan>&       new_spans  = (mm != nullptr) ? mm->spans : kEmptySpans;
     const int                           max_rewind = swa_ring_ - static_cast<int>(c_.n_swa);
     auto compute_valid_lcp = [&](const std::vector<int32_t>& old_toks, const std::vector<ImageSpan>& old_spans,
-                                 int old_len) -> int {
+                                 int old_len, int swa_floor) -> int {
         const int limit = std::min(n - 1, old_len);
         int       m     = 0;
         while (m < limit && old_toks[m] == tokens[m]) ++m;
@@ -1592,14 +2562,16 @@ int Engine::prefill(std::span<const int32_t> tokens, Dumper* dump, bool all_logi
         for (const auto& s : new_spans) {
             if (s.start < m && (!has_exact(old_spans, s) || s.start + s.count > m)) m = std::min(m, s.start);
         }
+        const int eff_floor = std::max(swa_floor, std::max(0, old_len - swa_ring_));
         if (old_len - m > max_rewind) m = 0;
+        if (m > 0 && std::max(0, m - static_cast<int>(c_.n_swa)) < eff_floor) m = 0;
         return m;
     };
 
     // Compute exact reusable KV prefix on GPU (never reuse when dumping or requesting all_logits)
     int lcp = 0;
     if (!dump && !all_logits && !cached_tokens_.empty()) {
-        lcp = compute_valid_lcp(cached_tokens_, cached_spans_, kv_len_);
+        lcp = compute_valid_lcp(cached_tokens_, cached_spans_, kv_len_, gpu_swa_floor_);
     }
 
     // Check host-RAM multi-session KV pool for a better prefix match (or preserve outgoing GPU session on context switch!)
@@ -1610,7 +2582,7 @@ int Engine::prefill(std::span<const int32_t> tokens, Dumper* dump, bool all_logi
             const KvSnapshot& snap  = ram_cache_[i];
             const int         limit = std::min(n - 1, snap.kv_len);
             if (limit <= best_lcp) continue;
-            const int m = compute_valid_lcp(snap.tokens, snap.spans, snap.kv_len);
+            const int m = compute_valid_lcp(snap.tokens, snap.spans, snap.kv_len, snap.swa_floor);
             if (m > best_lcp) {
                 best_lcp = m;
                 best_idx = i;
@@ -1687,10 +2659,18 @@ int Engine::prefill(std::span<const int32_t> tokens, Dumper* dump, bool all_logi
     const int n_eval     = n - lcp;
     const int E          = static_cast<int>(c_.n_embd);
     const int dflash_swa = dflash_ ? static_cast<int>(dflash_->config().n_swa) : 0;
+    if (lcp == 0) {
+        gpu_swa_floor_    = 0;
+        gpu_df_swa_floor_ = 0;
+    }
+    bool df_was_reset = false;
     if (dflash_) {
         if (lcp == 0 || dflash_->kv_len() < lcp ||
-            (dflash_->kv_len() - lcp) > (dflash_->ring_cap() - dflash_swa)) {
+            (dflash_->kv_len() - lcp) > (dflash_->ring_cap() - dflash_swa) ||
+            std::max(0, lcp - dflash_swa) < std::max(gpu_df_swa_floor_, std::max(0, dflash_->kv_len() - dflash_->ring_cap()))) {
             dflash_->reset();
+            gpu_df_swa_floor_ = 0;
+            df_was_reset      = (lcp > 0);
         } else {
             dflash_->set_kv_len(lcp);
         }
@@ -1702,6 +2682,10 @@ int Engine::prefill(std::span<const int32_t> tokens, Dumper* dump, bool all_logi
             const int  T          = std::min(chunk_, n_eval - off);
             const bool last       = (off + T == n_eval);
             const bool want_df    = (dflash_ != nullptr && !dump && (lcp + off + T > n - dflash_swa));
+            if (want_df && df_was_reset) {
+                gpu_df_swa_floor_ = lcp + off;
+                df_was_reset      = false;
+            }
             if (shards_.size() == 1) {
                 Shard&   s = shards_[0];
                 Buffers& b = (T == 1) ? s.step : s.batch;
@@ -1953,10 +2937,8 @@ void Engine::ensure_dflash_graph(bool greedy) {
         Buffers& b = main.batch;
         embed_tokens_norm_gpu(tok_embd_, d_seq_, main.d_pos, B, c_.rms_norm_eps, b.h, main.stream);
         run_shard_layers(main, b, B, nullptr, /*host_pos=*/-2, d_target_feats_, &weights_->output_norm, out_f32);
-        main.gemm->run(weights_->output, Act{b.xn, b.xn_q8, nullptr}, B, logits_blk_);
-        if (c_.logit_scale != 1.0f || c_.final_logit_softcapping > 0.0f) {
-            logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
-        }
+        main.gemm->run_head(weights_->output, Act{b.xn, b.xn_q8, nullptr}, B, logits_blk_, c_.logit_scale,
+                            c_.final_logit_softcapping);
         sample_verify_dflash(logits_blk_, V, B, d_sample_, greedy, main.d_pos, d_seq_, d_draft_ids_, d_q_ids_,
                              d_q_probs_, dflash_->config().selector_top_k, d_verify_out_, d_accepted_,
                              sample_scratch_blk_, main.stream);
@@ -2053,10 +3035,8 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
 
         // 4. Batched LM head over all B tokens in ONE MMQ call (output_norm already fused into layer 51!)
         Buffers& bm = main.batch;
-        main.gemm->run(weights_->output, Act{bm.xn, bm.xn_q8, nullptr}, B, logits_blk_);
-        if (c_.logit_scale != 1.0f || c_.final_logit_softcapping > 0.0f) {
-            logit_scale_softcap(logits_blk_, B * V, c_.logit_scale, c_.final_logit_softcapping, main.stream);
-        }
+        main.gemm->run_head(weights_->output, Act{bm.xn, bm.xn_q8, nullptr}, B, logits_blk_, c_.logit_scale,
+                            c_.final_logit_softcapping);
         if (prof) cudaEventRecord(ev3, main.stream);
 
         // 5. Verify all B positions in parallel on GPU (exact greedy or exact rejection sampling)
@@ -2094,7 +3074,8 @@ void Engine::step_dflash(int32_t anchor_token, const SampleParams& params, bool 
     // 7. Commit target KV positions [old_pos .. old_pos + n_commit - 1] & inject accepted features into DFlash-2!
     cached_tokens_.push_back(anchor_token);
     for (int i = 0; i < n_commit - 1; ++i) cached_tokens_.push_back(out_tokens[i]);
-    kv_len_ = old_pos + n_commit;
+    kv_len_        = old_pos + n_commit;
+    gpu_swa_floor_ = std::max(gpu_swa_floor_, std::max(0, old_pos + B - swa_ring_));
 
     for (Shard& s : shards_) {
         CUDA_CHECK(cudaSetDevice(s.device));

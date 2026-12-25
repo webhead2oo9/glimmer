@@ -59,10 +59,11 @@ void attention_decode(const float* q, const float* gate, KvCache kv, int n_head,
                       float2* out_ds, cudaStream_t stream);
 
 // Prefill / batched attention (T >= 1) at positions *pos .. *pos + T - 1: FP16 Tensor-Core FlashAttention-2
-// with optional Split-KV when host_pos >= 8192 and scratch != nullptr.
+// with optional Split-KV when host_pos >= 2048 and scratch != nullptr, and optional fused sigmoid(gate) + q8 quantize.
 void attention_prefill(const float* q, KvCache kv, int T, int n_head, int n_head_kv, int head_dim, const int32_t* pos,
                        int n_swa, float scale, float* out, cudaStream_t stream, int host_pos = -1,
-                       float* scratch = nullptr);
+                       float* scratch = nullptr, const float* gate = nullptr, int8_t* out_q = nullptr,
+                       float2* out_ds = nullptr);
 
 // Graph-capturable dynamic Split-KV batched attention + fused sigmoid(gate) + q8 quantize (for DFlash-2 T = B!).
 // Uses fixed grid dimensions (no host_pos dependency) and early-exits inactive KV splits inside the kernel.

@@ -231,13 +231,15 @@ __global__ void __launch_bounds__(kThreads) matvec_f_kernel(const uint8_t* __res
     }
 }
 
-// High-throughput MMQ dense kernel parameterized by WARPS (8 -> 128 rows/block for prefill, 2 -> 32 rows/block
-// or 1 -> 16 rows/block for small-T DFlash-2 verify!) with optional Split-K along blockIdx.z.
-template <uint32_t TYPE, int NT, int WARPS, bool SPLIT_K = false>
-__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kernel(
+// High-throughput MMQ dense kernel parameterized by WARPS (8 -> 128 rows/block for prefill, 4 -> 64 rows/block
+// or 2 -> 32 rows/block or 1 -> 16 rows/block for small-T DFlash-2 verify!) with optional Split-K & scale/softcap.
+template <uint32_t TYPE, int NT, int WARPS, bool SPLIT_K = false, bool APPLY_SCALE = false, int STAGES = 2>
+__global__ void __launch_bounds__(
+    WARPS * 32, (STAGES >= 3) ? (WARPS <= 2 ? 4 : 2) : (WARPS <= 2 ? 4 : (WARPS == 4 && NT <= 2 ? 3 : 2)))
+mmq_dense_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ Wd, uint64_t row_bytes, uint64_t d_stride,
     int64_t rows, int K, const int8_t* __restrict__ xq, const float2* __restrict__ xds, int T,
-    float* __restrict__ y, int sk_count) {
+    float* __restrict__ y, int sk_count, float scale = 1.0f, float softcap = 0.0f) {
     extern __shared__ __align__(16) uint8_t smem[];
     constexpr int                           kBlockRows = 16 * WARPS;
     const int                               t0         = blockIdx.x * 8 * NT;
@@ -246,10 +248,9 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kern
     int                                     sb0        = 0;
     int                                     sb1        = n_sb;
     if constexpr (SPLIT_K) {
-        const int sk   = static_cast<int>(blockIdx.z);
-        const int step = (n_sb + sk_count - 1) / sk_count;
-        sb0            = sk * step;
-        sb1            = min(n_sb, sb0 + step);
+        const int sk = static_cast<int>(blockIdx.z);
+        sb0          = (sk * n_sb) / sk_count;
+        sb1          = ((sk + 1) * n_sb) / sk_count;
     }
 
     const int     lane  = threadIdx.x % 32;
@@ -258,8 +259,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kern
     const int64_t r1    = r0 + 8;
     float         acc[1][NT][4];
     if constexpr (TYPE == GGML_TYPE_Q4_K && WARPS <= 4) {
-        mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, rbase, rows, K, xq, xds, t0, nt, sb0, sb1,
-                                             smem, acc[0]);
+        mmq::tile_range_q4k_async<NT, WARPS, STAGES>(W, Wd, row_bytes, d_stride, rbase, rows, K, xq, xds, t0, nt, sb0,
+                                                     sb1, smem, acc[0]);
     } else if constexpr (TYPE == GGML_TYPE_Q4_K) {
         const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * row_bytes : nullptr,
                                     r1 < rows ? W + static_cast<uint64_t>(r1) * row_bytes : nullptr};
@@ -286,7 +287,14 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kern
         for (int i = 0; i < 4; ++i) {
             const int     j = 8 * n + 2 * t + (i & 1);
             const int64_t r = i < 2 ? r0 : r1;
-            if (j < nt && r < rows) y[base + static_cast<size_t>(t0 + j) * rows + r] = acc[0][n][i];
+            if (j < nt && r < rows) {
+                float v = acc[0][n][i];
+                if constexpr (APPLY_SCALE) {
+                    v *= scale;
+                    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                }
+                y[base + static_cast<size_t>(t0 + j) * rows + r] = v;
+            }
         }
     }
 }
@@ -303,7 +311,7 @@ __global__ void __launch_bounds__(256) splitk_reduce_kernel(const float* __restr
 // Fused batched Q + K + V + Gate Q4_K MMQ using register-direct repacked WFrag<Q4_K> (1 launch instead of 4!).
 // Requires rq, rk, rv, rg to be multiples of 16 * WARPS so each CTA owns a single output tensor cleanly.
 template <int NT, int WARPS>
-__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkvg_q4k_kernel(
+__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : (WARPS == 4 && NT <= 2 ? 3 : 2)) mmq_dense_qkvg_q4k_kernel(
     const uint8_t* __restrict__ Wq, const uint16_t* __restrict__ Wqd, const uint8_t* __restrict__ Wk,
     const uint16_t* __restrict__ Wkd, const uint8_t* __restrict__ Wv, const uint16_t* __restrict__ Wvd,
     const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t row_bytes, uint64_t d_stride,
@@ -359,7 +367,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkvg
 
 // Fused batched Q + K + V Q4_K MMQ for DFlash-2 (1 launch instead of 3 + Split-K reduces!).
 template <int NT, int WARPS>
-__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_qkv_q4k_kernel(
+__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : (WARPS == 4 && NT <= 2 ? 3 : 2)) mmq_dense_qkv_q4k_kernel(
     const uint8_t* __restrict__ Wq, const uint16_t* __restrict__ Wqd, const uint8_t* __restrict__ Wk,
     const uint16_t* __restrict__ Wkd, const uint8_t* __restrict__ Wv, const uint16_t* __restrict__ Wvd,
     uint64_t row_bytes, uint64_t d_stride, int64_t rq, int64_t rk, int64_t rv, int K, const int8_t* __restrict__ xq,
@@ -455,6 +463,229 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 2) mmq_dense_kv_q
             const int     j = 8 * n + 2 * t + (i & 1);
             const int64_t r = i < 2 ? r0 : r1;
             if (j < nt && r < rows) y[static_cast<size_t>(t0 + j) * rows + r] = acc[0][n][i];
+        }
+    }
+}
+
+// Fused 5-layer K + V Q4_K MMQ for DFlash-2 inject_dev (10 matrices = 10,240 rows in ONE launch!).
+template <int NT, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, WARPS <= 2 ? 4 : 3) mmq_dense_kv5_q4k_kernel(
+    const KvProj5Q4K p, int64_t rows_per_mat, uint64_t row_bytes, uint64_t d_stride, int K,
+    const int8_t* __restrict__ xq, const float2* __restrict__ xds, int T, float* __restrict__ y_all) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    constexpr int                           kBlockRows = 16 * WARPS;
+    const int64_t                           gr_total   = static_cast<int64_t>(blockIdx.y) * kBlockRows;
+    const int                               mat_idx    = static_cast<int>(gr_total / rows_per_mat);
+    const int64_t                           gr_base    = gr_total - static_cast<int64_t>(mat_idx) * rows_per_mat;
+    const uint8_t*                          W          = p.w[mat_idx];
+    const uint16_t*                         Wd         = p.wd[mat_idx];
+    float* y = y_all + static_cast<size_t>(mat_idx) * static_cast<size_t>(T) * static_cast<size_t>(rows_per_mat);
+
+    const int     t0   = blockIdx.x * 8 * NT;
+    const int     nt   = min(8 * NT, T - t0);
+    const int     n_sb = K / mmq::kSlab;
+    const int     lane = threadIdx.x & 31;
+    const int64_t r0   = gr_base + (threadIdx.x >> 5) * 16 + (lane >> 2);
+    const int64_t r1   = r0 + 8;
+    float         acc[NT][4];
+    mmq::tile_range_q4k_async<NT, WARPS>(W, Wd, row_bytes, d_stride, gr_base, rows_per_mat, K, xq, xds, t0, nt, 0, n_sb,
+                                         smem, acc);
+
+    const int t = lane & 3;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int     j = 8 * n + 2 * t + (i & 1);
+            const int64_t r = i < 2 ? r0 : r1;
+            if (j < nt && r < rows_per_mat) y[static_cast<size_t>(t0 + j) * rows_per_mat + r] = acc[n][i];
+        }
+    }
+}
+
+// Race-free 2-stage cp.async BF16 Tensor-Core GEMM for skinny T <= 16 (DFlash-2 conv_proj & selector_hidden, STACK:0!).
+__device__ __forceinline__ int swz64_bf16(int row, int col) {
+    return col ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ void ldmatrix_x4_bf16(uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3,
+                                                 const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_bf16_m16n8k16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int WARPS, bool SPLIT_K>
+__global__ void __launch_bounds__(WARPS * 32, 6) mmq_bf16_tc_t16_kernel(
+    const uint16_t* __restrict__ W, int64_t rows, int K, const uint16_t* __restrict__ X, int T, float* __restrict__ Y,
+    int sk_count) {
+    constexpr int kRows = 16 * WARPS;
+    constexpr int kSlab = 64;
+    __shared__ __align__(16) uint16_t sx[2][16][kSlab];
+    __shared__ __align__(16) uint16_t sw[2][kRows][kSlab];
+
+    const int n_sb = K / kSlab;
+    int       sb0  = 0;
+    int       sb1  = n_sb;
+    if constexpr (SPLIT_K) {
+        const int sk = static_cast<int>(blockIdx.z);
+        sb0          = (sk * n_sb) / sk_count;
+        sb1          = ((sk + 1) * n_sb) / sk_count;
+    }
+
+    const int     tid   = threadIdx.x;
+    const int     warp  = tid >> 5;
+    const int     lane  = tid & 31;
+    const int64_t rbase = static_cast<int64_t>(blockIdx.y) * kRows;
+
+    auto issue = [&](int st, int sb) {
+        const int k0 = sb * kSlab;
+#pragma unroll
+        for (int i = tid; i < 16 * (kSlab / 8); i += WARPS * 32) {
+            const int       t   = i >> 3;
+            const int       c8  = (i & 7) << 3;
+            const bool      ok  = (t < T);
+            const uint16_t* src = ok ? (X + static_cast<size_t>(t) * K + k0 + c8) : X;
+            mmq::cp_async16_cg(&sx[st][t][swz64_bf16(t, c8)], src, ok);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int       idx = u * (WARPS * 32) + tid;
+            const int       lr  = idx >> 3;
+            const int       c8  = (idx & 7) << 3;
+            const int64_t   r   = rbase + lr;
+            const bool      ok  = (r < rows);
+            const uint16_t* src = ok ? (W + static_cast<size_t>(r) * K + k0 + c8) : W;
+            mmq::cp_async16_cg(&sw[st][lr][swz64_bf16(lr, c8)], src, ok);
+        }
+        mmq::cp_async_commit();
+    };
+
+    float acc[2][4] = {};
+    if (sb0 < sb1) {
+        issue(0, sb0);
+
+        const int w_row     = warp * 16 + (lane & 15);
+        const int w_col_off = (lane >> 4) << 3;
+        const int x_row     = (lane & 7) | ((lane >> 1) & 8);
+        const int x_col_off = lane & 8;
+
+        for (int sb = sb0; sb < sb1; ++sb) {
+            const int cur  = (sb - sb0) & 1;
+            const int next = cur ^ 1;
+            mmq::cp_async_wait<0>();
+            if constexpr (WARPS == 1) __syncwarp();
+            else __syncthreads();
+            if (sb + 1 < sb1) issue(next, sb + 1);
+
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int kd = kk * 16;
+                uint32_t  a0, a1, a2, a3, b0, b1, b2, b3;
+                ldmatrix_x4_bf16(a0, a1, a2, a3, &sw[cur][w_row][swz64_bf16(w_row, kd + w_col_off)]);
+                ldmatrix_x4_bf16(b0, b1, b2, b3, &sx[cur][x_row][swz64_bf16(x_row, kd + x_col_off)]);
+                mma_bf16_m16n8k16(acc[0], a0, a1, a2, a3, b0, b1);
+                mma_bf16_m16n8k16(acc[1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+    }
+
+    const int     g    = lane >> 2;
+    const int     lt   = lane & 3;
+    const int64_t r0   = rbase + warp * 16 + g;
+    const int64_t r1   = r0 + 8;
+    const size_t  base = SPLIT_K ? (static_cast<size_t>(blockIdx.z) * static_cast<size_t>(T) * rows) : 0;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int t0 = 8 * n + 2 * lt;
+        const int t1 = t0 + 1;
+        if (t0 < T && r0 < rows) Y[base + static_cast<size_t>(t0) * rows + r0] = acc[n][0];
+        if (t1 < T && r0 < rows) Y[base + static_cast<size_t>(t1) * rows + r0] = acc[n][1];
+        if (t0 < T && r1 < rows) Y[base + static_cast<size_t>(t0) * rows + r1] = acc[n][2];
+        if (t1 < T && r1 < rows) Y[base + static_cast<size_t>(t1) * rows + r1] = acc[n][3];
+    }
+}
+
+// High-T (T > 32, e.g. T = 512 pp512!) Split-Warp Q4_K gate + up + SwiGLU + q8 quantize kernel:
+// 2 * HALF_WARPS = 8 warps (256 threads) x 2 CTAs/SM = 16 warps/SM sharing one 44 KB 2-stage cp.async ActQ8 ring (REG:128 STACK:0!).
+template <int NT, int HALF_WARPS>
+__global__ void __launch_bounds__(2 * HALF_WARPS * 32, 2) mmq_gate_up_swiglu_q4k_high_t_kernel(
+    const uint8_t* __restrict__ Wg, const uint16_t* __restrict__ Wgd, uint64_t rb_g, uint64_t ds_g,
+    const uint8_t* __restrict__ Wu, const uint16_t* __restrict__ Wud, uint64_t rb_u, uint64_t ds_u, int64_t rows, int K,
+    const int8_t* __restrict__ xq, const float2* __restrict__ xds, int T, int8_t* __restrict__ out_q,
+    float2* __restrict__ out_ds) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    constexpr int                           kTotalWarps = 2 * HALF_WARPS;
+    constexpr int                           kBlockRows  = 16 * HALF_WARPS;
+    const int                               t0          = blockIdx.x * 8 * NT;
+    const int                               nt          = min(8 * NT, T - t0);
+    const int                               n_sb        = K / mmq::kSlab;
+    const int                               warp        = threadIdx.x >> 5;
+    const int                               lane        = threadIdx.x & 31;
+    const int                               g           = lane >> 2;
+    const int                               t           = lane & 3;
+    const bool                              is_up       = (warp >= HALF_WARPS);
+    const int                               sub_warp    = is_up ? (warp - HALF_WARPS) : warp;
+    const int64_t                           rbase       = static_cast<int64_t>(blockIdx.y) * kBlockRows;
+    const int64_t                           r0          = rbase + sub_warp * 16 + g;
+    const int64_t                           r1          = r0 + 8;
+
+    const uint8_t*  W   = is_up ? Wu : Wg;
+    const uint16_t* Wd  = is_up ? Wud : Wgd;
+    const uint64_t  rb  = is_up ? rb_u : rb_g;
+    const uint64_t  ds  = is_up ? ds_u : ds_g;
+    const uint8_t*  rowp[2]  = {r0 < rows ? W + static_cast<uint64_t>(r0) * rb : nullptr,
+                                r1 < rows ? W + static_cast<uint64_t>(r1) * rb : nullptr};
+    const uint16_t* drowp[2] = {r0 < rows ? Wd + static_cast<uint64_t>(r0) * ds : nullptr,
+                                r1 < rows ? Wd + static_cast<uint64_t>(r1) * ds : nullptr};
+
+    float acc[NT][4];
+    mmq::tile_range_q4k_act_async<NT, kTotalWarps>(rowp, drowp, n_sb, 0, n_sb, K, xq, xds, t0, nt, smem, acc);
+    __syncthreads();
+
+    float* sm_out = reinterpret_cast<float*>(smem);
+    if (!is_up) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j  = 8 * n + 2 * t + (i & 1);
+                const int lr = sub_warp * 16 + g + (i < 2 ? 0 : 8);
+                if (j < nt) sm_out[j * kBlockRows + lr] = siluf_(acc[n][i]);
+            }
+        }
+    }
+    __syncthreads();
+    if (is_up) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int j  = 8 * n + 2 * t + (i & 1);
+                const int lr = sub_warp * 16 + g + (i < 2 ? 0 : 8);
+                if (j < nt) sm_out[j * kBlockRows + lr] *= acc[n][i];
+            }
+        }
+    }
+    __syncthreads();
+    for (int j = warp; j < nt; j += kTotalWarps) {
+#pragma unroll
+        for (int grp = 0; grp < kBlockRows; grp += 32) {
+            const int64_t r = rbase + grp + lane;
+            if (r < rows) {
+                const size_t idx = static_cast<size_t>(t0 + j) * rows + r;
+                store_q8_block(sm_out[j * kBlockRows + grp + lane], static_cast<int>(idx), out_q, out_ds);
+            }
         }
     }
 }
@@ -571,18 +802,20 @@ int launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cud
     };
 
     int chosen_sk = 1;
-    auto go = [&](auto nt_c, auto w_c, int sk) {
+    auto go_st = [&](auto nt_c, auto w_c, auto st_c, int sk) {
         constexpr int NT     = decltype(nt_c)::value;
         constexpr int WARPS  = decltype(w_c)::value;
+        constexpr int STAGES = decltype(st_c)::value;
         const size_t  smem_b = (TYPE == GGML_TYPE_Q4_K)
-                                   ? (WARPS <= 4 ? mmq::smem_bytes_q4k_2stage(NT, WARPS, 1) : 2 * mmq::smem_bytes(NT))
+                                   ? (WARPS <= 4 ? mmq::smem_bytes_q4k_nstage(NT, WARPS, STAGES, 1)
+                                                 : 2 * mmq::smem_bytes(NT))
                                    : mmq::smem_bytes(NT);
         const int64_t rb     = (rows + 16 * WARPS - 1) / (16 * WARPS);
         const int     tb     = (T + 8 * NT - 1) / (8 * NT);
         chosen_sk            = sk;
         if (sk > 1) {
             const dim3 grid(static_cast<unsigned>(tb), static_cast<unsigned>(rb), static_cast<unsigned>(sk));
-            mmq_dense_kernel<TYPE, NT, WARPS, true><<<grid, WARPS * 32, smem_b, stream>>>(
+            mmq_dense_kernel<TYPE, NT, WARPS, true, false, STAGES><<<grid, WARPS * 32, smem_b, stream>>>(
                 W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q, x.ds, T,
                 split_buf, sk);
             if (!defer_splitk_reduce) {
@@ -592,10 +825,13 @@ int launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cud
             }
         } else {
             const dim3 grid(static_cast<unsigned>(tb), static_cast<unsigned>(rb));
-            mmq_dense_kernel<TYPE, NT, WARPS, false><<<grid, WARPS * 32, smem_b, stream>>>(
+            mmq_dense_kernel<TYPE, NT, WARPS, false, false, STAGES><<<grid, WARPS * 32, smem_b, stream>>>(
                 W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q, x.ds, T,
                 y, 1);
         }
+    };
+    auto go = [&](auto nt_c, auto w_c, int sk) {
+        go_st(nt_c, w_c, std::integral_constant<int, 2>{}, sk);
     };
 
     // Small-row projections (attn_k / attn_v = 256..1024 rows): 1 warp/block (16 rows/block, zero __syncthreads) + Split-K!
@@ -612,12 +848,34 @@ int launch_matmul_q8(const DeviceTensor& W, const ActQ8& x, int T, float* y, cud
     // Small-T (DFlash-2 T=15/16 verify & draft!):
     if (T <= 32) {
         const int64_t rb2 = (rows + 31) / 32;
+        const int64_t rb4 = (rows + 63) / 64;
         if (T <= 16) {
+            if constexpr (TYPE == GGML_TYPE_Q4_K) {
+                if (rows >= 32768) {
+                    // lm_head (202,048 x 6,656): 3-stage cp.async NT=1, WARPS=4 (893 GB/s cold GDDR6X!)
+                    go_st(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{},
+                          std::integral_constant<int, 3>{}, 1);
+                    return chosen_sk;
+                }
+                if (n_sb >= 64) {
+                    // ffn_down (6,656 x 19,968, n_sb=78) & fc (6,656 x 33,280): 3-stage cp.async NT=1, WARPS=2 (4 CTAs/SM, sk=3 -> 796 GB/s!)
+                    const int tb1 = (T + 7) / 8;
+                    go_st(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{},
+                          std::integral_constant<int, 3>{}, pick_sk(tb1 * rb2, 9));
+                    return chosen_sk;
+                }
+                if ((rows % 64) == 0) {
+                    go(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, pick_sk(rb4, 2));
+                    return chosen_sk;
+                }
+                const int sk = (rb2 >= 4 * n_sm) ? 1 : pick_sk(rb2, 3);
+                go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, sk);
+                return chosen_sk;
+            }
             const int sk_mult = (n_sb >= 64) ? 10 : 6;
             const int sk      = (rb2 >= 4 * n_sm) ? 1 : pick_sk(rb2, sk_mult);
             go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, sk);
         } else {
-            const int64_t rb4 = (rows + 63) / 64;
             if (rb4 >= 6 * n_sm) {
                 go(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, 1);
             } else {
@@ -1184,7 +1442,14 @@ void matmul_qkvg_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const Devic
     const int     K    = static_cast<int>(Wq.ne[0]);
     const auto    rb   = Wq.payload_row_bytes();
     const auto    ds   = Wq.scale_row_elems();
-    if (T <= 32) {
+    if (T <= 16 && (rq % 64 == 0) && (rk % 64 == 0) && (rv % 64 == 0) && (rg % 64 == 0)) {
+        // 3-CTA/SM (12 warps/SM) single-wave NT=2, WARPS=4 (136 CTAs, 828 GB/s cold GDDR6X!)
+        constexpr int NT = 2, WARPS = 4;
+        const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
+        mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
+            Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, Wg.data, Wg.scales, rb, ds, rq, rk, rv, rg, K,
+            x.q, x.ds, T, yq, yk, yv, yg);
+    } else if (T <= 32) {
         constexpr int NT = 2, WARPS = 2;
         const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
         mmq_dense_qkvg_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
@@ -1215,10 +1480,17 @@ void matmul_qkv_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const Device
     const int     K    = static_cast<int>(Wq.ne[0]);
     const auto    rb   = Wq.payload_row_bytes();
     const auto    ds   = Wq.scale_row_elems();
-    constexpr int NT = 2, WARPS = 2;
-    const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
-    mmq_dense_qkv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
-        Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, rb, ds, rq, rk, rv, K, x.q, x.ds, T, yq, yk, yv);
+    if (T <= 16 && (rq % 64 == 0) && (rk % 64 == 0) && (rv % 64 == 0)) {
+        constexpr int NT = 2, WARPS = 4;
+        const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
+        mmq_dense_qkv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
+            Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, rb, ds, rq, rk, rv, K, x.q, x.ds, T, yq, yk, yv);
+    } else {
+        constexpr int NT = 2, WARPS = 2;
+        const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
+        mmq_dense_qkv_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
+            Wq.data, Wq.scales, Wk.data, Wk.scales, Wv.data, Wv.scales, rb, ds, rq, rk, rv, K, x.q, x.ds, T, yq, yk, yv);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1237,13 +1509,23 @@ void matmul_kv_q4k(const DeviceTensor& Wk, const DeviceTensor& Wv, const ActQ8& 
     CUDA_CHECK(cudaGetLastError());
 }
 
+void matmul_kv5_q4k(const KvProj5Q4K& p, int64_t rows_per_mat, uint64_t row_bytes, uint64_t d_stride, int K,
+                    const ActQ8& x, int T, float* y_all, cudaStream_t stream) {
+    const int64_t rtot = 10 * rows_per_mat;
+    constexpr int NT = 2, WARPS = 2;
+    const dim3    grid(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(rtot / (16 * WARPS)));
+    mmq_dense_kv5_q4k_kernel<NT, WARPS><<<grid, WARPS * 32, mmq::smem_bytes_q4k_2stage(NT, WARPS, 1), stream>>>(
+        p, rows_per_mat, row_bytes, d_stride, K, x.q, x.ds, T, y_all);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void matmul_gate_up_swiglu_q4k(const DeviceTensor& W_gate, const DeviceTensor& W_up, const ActQ8& x, int T,
                                ActQ8 out_q8, cudaStream_t stream) {
     const int64_t rows = W_gate.rows();
     const int     K    = static_cast<int>(W_gate.ne[0]);
-    auto          go   = [&](auto nt_c, auto hw_c) {
-        constexpr int NT         = decltype(nt_c)::value;
-        constexpr int HALF_WARPS = decltype(hw_c)::value;
+    if (T <= 16) {
+        constexpr int NT         = 1;
+        constexpr int HALF_WARPS = 2;
         const size_t  smem_b     = std::max(mmq::smem_bytes_q4k_split2_2stage(NT, HALF_WARPS),
                                             static_cast<size_t>(8 * NT * 16 * HALF_WARPS) * sizeof(float));
         const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
@@ -1251,8 +1533,37 @@ void matmul_gate_up_swiglu_q4k(const DeviceTensor& W_gate, const DeviceTensor& W
         mmq_gate_up_swiglu_q4k_kernel<NT, HALF_WARPS><<<grid, 2 * HALF_WARPS * 32, smem_b, stream>>>(
             W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
             W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
-    };
-    go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    } else if (T <= 32) {
+        constexpr int NT         = 2;
+        constexpr int HALF_WARPS = 2;
+        const size_t  smem_b     = std::max(mmq::smem_bytes_q4k_split2_2stage(NT, HALF_WARPS),
+                                            static_cast<size_t>(8 * NT * 16 * HALF_WARPS) * sizeof(float));
+        const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
+                           static_cast<unsigned>((rows + 16 * HALF_WARPS - 1) / (16 * HALF_WARPS)));
+        mmq_gate_up_swiglu_q4k_kernel<NT, HALF_WARPS><<<grid, 2 * HALF_WARPS * 32, smem_b, stream>>>(
+            W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
+            W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
+    } else if (T >= 64) {
+        constexpr int NT         = 8;
+        constexpr int HALF_WARPS = 4;
+        const size_t  smem_b     = std::max(2 * mmq::smem_bytes(NT),
+                                            static_cast<size_t>(8 * NT * 16 * HALF_WARPS) * sizeof(float));
+        const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
+                           static_cast<unsigned>((rows + 16 * HALF_WARPS - 1) / (16 * HALF_WARPS)));
+        mmq_gate_up_swiglu_q4k_high_t_kernel<NT, HALF_WARPS><<<grid, 2 * HALF_WARPS * 32, smem_b, stream>>>(
+            W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
+            W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
+    } else {
+        constexpr int NT         = 4;
+        constexpr int HALF_WARPS = 4;
+        const size_t  smem_b     = std::max(2 * mmq::smem_bytes(NT),
+                                            static_cast<size_t>(8 * NT * 16 * HALF_WARPS) * sizeof(float));
+        const dim3    grid(static_cast<unsigned>((T + 8 * NT - 1) / (8 * NT)),
+                           static_cast<unsigned>((rows + 16 * HALF_WARPS - 1) / (16 * HALF_WARPS)));
+        mmq_gate_up_swiglu_q4k_high_t_kernel<NT, HALF_WARPS><<<grid, 2 * HALF_WARPS * 32, smem_b, stream>>>(
+            W_gate.data, W_gate.scales, W_gate.payload_row_bytes(), W_gate.scale_row_elems(), W_up.data, W_up.scales,
+            W_up.payload_row_bytes(), W_up.scale_row_elems(), rows, K, x.q, x.ds, T, out_q8.q, out_q8.ds);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1342,7 +1653,40 @@ void Gemm::run(const DeviceTensor& W, const Act& x, int T, float* y) {
         matvec(W, x, y, stream_, T);
         return;
     }
-    const bool         bf16  = W.type == GGML_TYPE_BF16;
+    const bool bf16 = W.type == GGML_TYPE_BF16;
+    if (bf16 && x.bf16 != nullptr && T > kMaxMatvecT && T <= 16 && (K % 64 == 0) && K >= 256) {
+        const size_t n_elems = static_cast<size_t>(T) * static_cast<size_t>(rows);
+        const int    n_sb    = static_cast<int>(K / 64);
+        if (rows <= 512) {
+            const int  max_sk = std::min(8, n_sb);
+            const int  sk     = (max_sk > 1 && n_elems > 0 && split_cap_ >= static_cast<size_t>(max_sk) * n_elems) ? max_sk : 1;
+            const dim3 grid(1u, static_cast<unsigned>((rows + 15) / 16), static_cast<unsigned>(sk));
+            if (sk > 1) {
+                mmq_bf16_tc_t16_kernel<1, true><<<grid, 32, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(W.data), rows, static_cast<int>(K), x.bf16, T, split_, sk);
+                splitk_reduce_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, stream_>>>(
+                    split_, y, n_elems, sk);
+            } else {
+                mmq_bf16_tc_t16_kernel<1, false><<<grid, 32, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(W.data), rows, static_cast<int>(K), x.bf16, T, y, 1);
+            }
+        } else {
+            const int  max_sk = std::min(5, n_sb);
+            const int  sk     = (max_sk > 1 && n_elems > 0 && split_cap_ >= static_cast<size_t>(max_sk) * n_elems) ? max_sk : 1;
+            const dim3 grid(1u, static_cast<unsigned>((rows + 31) / 32), static_cast<unsigned>(sk));
+            if (sk > 1) {
+                mmq_bf16_tc_t16_kernel<2, true><<<grid, 64, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(W.data), rows, static_cast<int>(K), x.bf16, T, split_, sk);
+                splitk_reduce_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, stream_>>>(
+                    split_, y, n_elems, sk);
+            } else {
+                mmq_bf16_tc_t16_kernel<2, false><<<grid, 64, 0, stream_>>>(
+                    reinterpret_cast<const uint16_t*>(W.data), rows, static_cast<int>(K), x.bf16, T, y, 1);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const void*        xp    = bf16 ? static_cast<const void*>(x.bf16) : static_cast<const void*>(x.f);
     const cudaDataType dtype = bf16 ? CUDA_R_16BF : CUDA_R_32F;
     auto* const        h     = static_cast<cublasHandle_t>(handle_);
@@ -1350,6 +1694,37 @@ void Gemm::run(const DeviceTensor& W, const Act& x, int T, float* y) {
     CUBLAS_CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows), T, static_cast<int>(K), &alpha,
                               W.data, dtype, static_cast<int>(K), xp, dtype, static_cast<int>(K), &beta, y, CUDA_R_32F,
                               static_cast<int>(rows), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
+void Gemm::run_head(const DeviceTensor& W, const Act& x, int T, float* y, float scale, float softcap) {
+    const int64_t K    = W.ne[0];
+    const int64_t rows = W.rows();
+    if (T == 1 && (W.type == GGML_TYPE_Q4_K || W.type == GGML_TYPE_Q6_K || W.type == GGML_TYPE_Q8_0)) {
+        matvec_head_t1(W, x.q8, y, scale, softcap, stream_);
+        return;
+    }
+    if (T > kMaxMatvecT && T <= 16 && W.type == GGML_TYPE_Q4_K && (K % mmq::kSlab == 0) && rows >= 32768) {
+        constexpr int NT     = 1;
+        constexpr int WARPS  = 4;
+        constexpr int STAGES = 3;
+        const size_t  smem_b = mmq::smem_bytes_q4k_nstage(NT, WARPS, STAGES, 1);
+        const dim3    grid(static_cast<unsigned>((T + 7) / 8), static_cast<unsigned>((rows + 63) / 64));
+        if (scale != 1.0f || softcap > 0.0f) {
+            mmq_dense_kernel<GGML_TYPE_Q4_K, NT, WARPS, false, true, STAGES><<<grid, WARPS * 32, smem_b, stream_>>>(
+                W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q8.q, x.q8.ds,
+                T, y, 1, scale, softcap);
+        } else {
+            mmq_dense_kernel<GGML_TYPE_Q4_K, NT, WARPS, false, false, STAGES><<<grid, WARPS * 32, smem_b, stream_>>>(
+                W.data, W.scales, W.payload_row_bytes(), W.scale_row_elems(), rows, static_cast<int>(K), x.q8.q, x.q8.ds,
+                T, y, 1, 1.0f, 0.0f);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    run(W, x, T, y);
+    if (scale != 1.0f || softcap > 0.0f) {
+        logit_scale_softcap(y, T * static_cast<int>(rows), scale, softcap, stream_);
+    }
 }
 
 int Gemm::run_splitk(const DeviceTensor& W, const Act& x, int T, float* y, const float** out_src, size_t* out_stride) {

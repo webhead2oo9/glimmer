@@ -36,6 +36,14 @@ void matmul_qkv_q4k(const DeviceTensor& Wq, const DeviceTensor& Wk, const Device
 void matmul_kv_q4k(const DeviceTensor& Wk, const DeviceTensor& Wv, const ActQ8& x, int T, float* yk, float* yv,
                    cudaStream_t stream);
 
+// Fused 5-layer K + V Q4_K projection for DFlash-2 feature injection (10 matrices = 10,240 rows in 1 launch!).
+struct KvProj5Q4K {
+    const uint8_t*  w[10]  = {};
+    const uint16_t* wd[10] = {};
+};
+void matmul_kv5_q4k(const KvProj5Q4K& p, int64_t rows_per_mat, uint64_t row_bytes, uint64_t d_stride, int K,
+                    const ActQ8& x, int T, float* y_all, cudaStream_t stream);
+
 // Fused T=1 head GEMV + scale + optional tanh softcapping in one pass.
 void matvec_head_t1(const DeviceTensor& W, const ActQ8& x, float* y, float scale, float softcap, cudaStream_t stream);
 
@@ -57,6 +65,7 @@ public:
     Gemm& operator=(const Gemm&) = delete;
 
     void run(const DeviceTensor& W, const Act& x, int T, float* y);
+    void run_head(const DeviceTensor& W, const Act& x, int T, float* y, float scale, float softcap);
 
     // Runs quantized matmul without launching splitk_reduce_kernel when Split-K is chosen:
     // returns sk >= 1, sets *out_src to either y (when sk == 1) or internal split_ buffer (when sk > 1),

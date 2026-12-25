@@ -10,9 +10,15 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#if defined(_MSC_VER)
+#include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <span>
@@ -132,7 +138,7 @@ private:
         float*    dump_tmp   = nullptr; // [T, n_embd] optional scratch for parity dumps
     };
 
-    static constexpr int kDmaSlots = 4;
+    static constexpr int kDmaSlots = 8;
 
     struct Shard {
         int                   device              = 0;
@@ -175,55 +181,90 @@ private:
 
     // Host-RAM multi-session KV snapshot pool (double-buffered pinned DMA)
     struct RawBytes {
-        uint8_t* ptr = nullptr;
-        size_t   sz  = 0;
-        size_t   cap = 0;
+        uint8_t* ptr    = nullptr;
+        size_t   sz     = 0;
+        size_t   cap    = 0;
+        bool     pinned = false;
         RawBytes() = default;
-        ~RawBytes() { delete[] ptr; }
+        ~RawBytes() { release(); }
         RawBytes(const RawBytes&)            = delete;
         RawBytes& operator=(const RawBytes&) = delete;
-        RawBytes(RawBytes&& o) noexcept : ptr(o.ptr), sz(o.sz), cap(o.cap) {
-            o.ptr = nullptr;
-            o.sz  = 0;
-            o.cap = 0;
+        RawBytes(RawBytes&& o) noexcept : ptr(o.ptr), sz(o.sz), cap(o.cap), pinned(o.pinned) {
+            o.ptr    = nullptr;
+            o.sz     = 0;
+            o.cap    = 0;
+            o.pinned = false;
         }
         RawBytes& operator=(RawBytes&& o) noexcept {
             if (this != &o) {
-                delete[] ptr;
-                ptr   = o.ptr;
-                sz    = o.sz;
-                cap   = o.cap;
-                o.ptr = nullptr;
-                o.sz  = 0;
-                o.cap = 0;
+                release();
+                ptr      = o.ptr;
+                sz       = o.sz;
+                cap      = o.cap;
+                pinned   = o.pinned;
+                o.ptr    = nullptr;
+                o.sz     = 0;
+                o.cap    = 0;
+                o.pinned = false;
             }
             return *this;
         }
-        void ensure(size_t need, size_t alloc_cap) {
+        void ensure(size_t need, size_t alloc_cap = 0, size_t preserve_prefix = 0) {
             if (need > cap) {
-                delete[] ptr;
-                cap = alloc_cap > need ? alloc_cap : need;
-                ptr = new uint8_t[cap]; // uninitialized: avoids upfront memset(0) & page faults
+                const size_t new_cap   = (alloc_cap >= need) ? alloc_cap : (need + (32ull << 20));
+                const size_t reg_bytes = ((new_cap > 0 ? new_cap : 4096) + 4095) & ~size_t(4095);
+#if defined(_MSC_VER)
+                auto* new_ptr = static_cast<uint8_t*>(_aligned_malloc(reg_bytes, 4096));
+#else
+                auto* new_ptr = static_cast<uint8_t*>(std::aligned_alloc(4096, reg_bytes));
+#endif
+                if (!new_ptr) throw std::bad_alloc();
+                bool new_pinned = false;
+                if (cudaHostRegister(new_ptr, reg_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                    new_pinned = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+                if (ptr != nullptr && preserve_prefix > 0) {
+                    const size_t keep   = (preserve_prefix < sz ? preserve_prefix : sz);
+                    const size_t copy_n = (keep < new_cap ? keep : new_cap);
+                    if (copy_n > 0) std::memcpy(new_ptr, ptr, copy_n);
+                }
+                release();
+                ptr    = new_ptr;
+                cap    = new_cap;
+                pinned = new_pinned;
             }
             sz = need;
         }
-        void release() {
-            delete[] ptr;
-            ptr = nullptr;
-            sz  = 0;
-            cap = 0;
+        void release() noexcept {
+            if (ptr != nullptr) {
+                if (pinned) (void)cudaHostUnregister(ptr);
+#if defined(_MSC_VER)
+                _aligned_free(ptr);
+#else
+                std::free(ptr);
+#endif
+            }
+            ptr    = nullptr;
+            sz     = 0;
+            cap    = 0;
+            pinned = false;
         }
         uint8_t*       data() { return ptr; }
         const uint8_t* data() const { return ptr; }
         size_t         size() const { return sz; }
         size_t         capacity() const { return cap; }
+        bool           is_pinned() const { return pinned; }
     };
     struct KvSnapshot {
-        uint64_t               id        = 0;
-        uint64_t               last_used = 0;
-        int                    kv_len    = 0;
-        int                    df_kv_len = 0;
-        bool                   fp8       = false;
+        uint64_t               id           = 0;
+        uint64_t               last_used    = 0;
+        int                    kv_len       = 0;
+        int                    df_kv_len    = 0;
+        int                    swa_floor    = 0;
+        int                    df_swa_floor = 0;
+        bool                   fp8          = false;
         std::vector<int32_t>   tokens;
         std::vector<ImageSpan> spans;
         RawBytes               data;
@@ -234,9 +275,10 @@ private:
         size_t         len = 0;
     };
     struct DmaSlice {
-        void*    dev  = nullptr;
-        uint8_t* host = nullptr;
-        size_t   len  = 0;
+        void*    dev      = nullptr;
+        uint8_t* host     = nullptr;
+        size_t   len      = 0;
+        uint32_t arena_id = 0; // non-zero only for slices inside the same single cudaMalloc arena
     };
     struct Fp8DmaSlice {
         __half*  dev      = nullptr;
@@ -245,12 +287,13 @@ private:
         size_t   n_blocks = 0;
     };
     uint8_t* shard_stage_slot(Shard& s, int slot) const;
-    size_t   snapshot_bytes(int kv_len, int df_kv_len, bool fp8) const;
+    size_t   snapshot_bytes(int kv_len, int df_kv_len, bool fp8, int swa_floor = 0, int df_swa_floor = 0,
+                            size_t* out_swa_header_bytes = nullptr) const;
     void     parallel_memcpy(std::span<const CopyOp> ops, size_t total_bytes);
-    void     dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices);
-    void     dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices);
-    void     dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices);
-    void     dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices);
+    void     dma_d2h_slices(Shard& s, const std::vector<DmaSlice>& slices, bool host_pinned = false);
+    void     dma_h2d_slices(Shard& s, const std::vector<DmaSlice>& slices, bool host_pinned = false);
+    void     dma_d2h_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices, bool host_pinned = false);
+    void     dma_h2d_fp8_slices(Shard& s, const std::vector<Fp8DmaSlice>& slices, bool host_pinned = false);
     void     evict_ram_cache_to(uint64_t target_bytes, uint64_t protect_id1, uint64_t protect_id2 = 0);
     void     save_gpu_to_ram_cache(uint64_t protect_id = 0);
     void     restore_ram_snapshot(const KvSnapshot& snap, int restore_len);
@@ -325,6 +368,8 @@ private:
     std::vector<int32_t>           cached_tokens_;
     std::vector<ImageSpan>         cached_spans_;
     int                            kv_len_               = 0;
+    int                            gpu_swa_floor_        = 0;
+    int                            gpu_df_swa_floor_     = 0;
     float*                         d_mm_embd_            = nullptr; // transient visual embeddings on shards_[0]
     size_t                         d_mm_embd_cap_        = 0;
     int32_t*                       d_mm_idx_             = nullptr; // [n_prompt] visual row indices on shards_[0]
@@ -346,9 +391,10 @@ private:
     const CopyOp*                  dma_ops_              = nullptr;
     size_t                         dma_ops_count_        = 0;
     size_t                         dma_total_bytes_      = 0;
-    uint64_t                       dma_gen_              = 0;
-    int                            dma_done_             = 0;
-    bool                           dma_stop_             = false;
+    std::atomic<uint64_t>          dma_work_gen_{0};
+    std::atomic<int>               dma_work_done_{0};
+    std::atomic<bool>              dma_burst_{false};
+    std::atomic<bool>              dma_stop_{false};
 
     // Track all cudaMalloc allocations for clean teardown
     std::vector<std::pair<int, void*>> allocs_;
